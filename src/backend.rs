@@ -961,7 +961,10 @@ fn tectonic_args(file: &str) -> Vec<String> {
 /// A compiler already on the PC (or the built-in one, once downloaded); never downloads.
 pub fn find_compiler(file: &str) -> Option<(PathBuf, Vec<String>)> {
     let args = |a: &[&str]| a.iter().map(|s| s.to_string()).chain([file.to_string()]).collect();
-    if let Some(t) = which("tectonic").or_else(|| Some(app_dir().join("tectonic.exe")).filter(|p| p.is_file())) {
+    if let Some(t) = which("tectonic")
+        .or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("tectonic.exe"))).filter(|p| p.is_file()))
+        .or_else(|| Some(app_dir().join("tectonic.exe")).filter(|p| p.is_file()))
+    {
         return Some((t, tectonic_args(file)));
     }
     if let (Some(l), Some(_)) = (which("latexmk"), which("perl")) {
