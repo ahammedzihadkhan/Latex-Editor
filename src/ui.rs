@@ -1359,6 +1359,22 @@ impl eframe::App for TexCraftApp {
             self.trigger_drive_sync(&ctx);
         }
 
+        if let Ok(shot_path) = std::env::var("INKTEX_SCREENSHOT") {
+            let pass = ctx.cumulative_pass_nr();
+            if pass < 12 {
+                ctx.request_repaint();
+            } else if pass == 12 {
+                let ctx_c = ctx.clone();
+                ctx.request_screenshot(move |img| {
+                    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                    if let Some(buf) = image::RgbaImage::from_raw(img.width() as u32, img.height() as u32, rgba) {
+                        let _ = buf.save(&shot_path);
+                    }
+                    ctx_c.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+        }
+
         let pal = self.theme.palette();
 
         // Merged title + menu bar (VS Code style; the window is frameless)
