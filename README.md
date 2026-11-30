@@ -48,7 +48,7 @@ By default, projects are stored in `Documents\TeX Projects`.
 - **Workspace & Top Bar**:
   - Click the **app logo** in the top-left to return to Projects Home.
   - **Menus**: `File`, `Edit`, `Insert`, `View`, `Format`, `Cloud`, `AI`, and `Help`.
-  - **Quick toggles**: `Files`, `History`, `AI`, view modes (`Code` / `Split` / `PDF`), `Sync`, and `Recompile` (`Ctrl+Enter`).
+  - **Quick toggles**: `Files`, `History`, `AI`, view modes (`Code` / `Split` / `PDF`), and `Recompile` (`Ctrl+Enter`).
   - **Resizable panes**: Drag the divider between Code and PDF (double-click resets to 50/50).
 
 - **Code Editor & Formatting Toolbar**:
@@ -67,11 +67,6 @@ By default, projects are stored in `Documents\TeX Projects`.
 
 - **Built-in LaTeX Compiler**:
   - Uses your installed `tectonic`, `latexmk`, or `pdflatex` if present; otherwise automatically downloads **Tectonic** to `%LOCALAPPDATA%\texcraft-ai\` on first compile.
-
-- **Google Drive Sync (`Cloud → Share / Connect Folder...`)**:
-  - **Auto-Detect Google Drive**: One-click detection for Google Drive for Desktop (`G:\My Drive`, `H:\My Drive`, `%USERPROFILE%\Google Drive`, etc.).
-  - **Pick Sync Folder...**: Sync with any Google Drive Desktop, OneDrive, or shared folder.
-  - **Google Drive Cloud API (OAuth)**: Import `client_secret.json` and sign in with Google OAuth for direct cloud sync and collaborator sharing.
 
 - **AI Assistant**:
   - Supports **Claude**, **Gemini** (API key or Google OAuth), and local **Ollama** models (`OLLAMA_URL`, default `http://127.0.0.1:11434`).

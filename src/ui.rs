@@ -1787,25 +1787,6 @@ impl TexCraftApp {
                             ui.close();
                         }
                     });
-
-                    top_menu_button(ui, pal, "Cloud", |ui| {
-                        if ui.button("Sync Now").clicked() {
-                            self.trigger_drive_sync(ctx);
-                            ui.close();
-                        }
-                        ui.checkbox(&mut self.live_sync, "Live Auto-Sync (12s)");
-                        if ui.button("Share / Connect Folder...").clicked() {
-                            if let Some(root) = &self.open_project_root {
-                                let meta = load_drive_meta(root);
-                                self.drive_folder_id = meta["folder_id"].as_str().unwrap_or("").to_string();
-                                if !self.drive_folder_id.is_empty() {
-                                    self.drive_share_url = format!("https://drive.google.com/drive/folders/{}", self.drive_folder_id);
-                                }
-                            }
-                            self.show_share_dlg = true;
-                            ui.close();
-                        }
-                    });
                 }
 
                 top_menu_button(ui, pal, "AI", |ui| {
@@ -1870,9 +1851,6 @@ impl TexCraftApp {
                         .stroke(Stroke::NONE);
                     if ui.add_enabled(!self.compiling, recompile_btn).on_hover_text("Ctrl+Enter").clicked() {
                         self.trigger_compile();
-                    }
-                    if pop_bar_button(ui, pal, if self.drive_syncing { "Syncing..." } else { "Sync" }, 12.0, false, pal.text).clicked() {
-                        self.trigger_drive_sync(ctx);
                     }
                     ui.separator();
                     for (m, lbl) in [(ViewMode::Pdf, "PDF"), (ViewMode::Split, "Split"), (ViewMode::Code, "Code")] {
@@ -2431,25 +2409,22 @@ impl TexCraftApp {
     }
 
     fn ui_workspace(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
-        let files_t = ctx.animate_bool_responsive(egui::Id::new("anim_files_drawer"), self.show_files_drawer);
-        let ai_t = ctx.animate_bool_responsive(egui::Id::new("anim_ai_drawer"), self.show_ai_drawer);
-
-        // Left Sidebar: File Tree & PDF History (Smooth slide animation)
-        if files_t > 0.02 {
+        // Left Sidebar: File Tree & PDF History
+        if self.show_files_drawer {
             egui::Panel::left("files_panel")
-                .resizable(self.show_files_drawer)
-                .default_size((220.0 * files_t).max(16.0))
-                .size_range(16.0..=360.0)
+                .resizable(true)
+                .default_size(220.0)
+                .size_range(140.0..=360.0)
                 .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }))
                 .show(ui, |ui| self.ui_file_tree(ui, ctx, pal));
         }
 
-        // Right AI Drawer (Smooth slide animation)
-        if ai_t > 0.02 {
+        // Right AI Drawer
+        if self.show_ai_drawer {
             egui::Panel::right("ai_panel")
-                .resizable(self.show_ai_drawer)
-                .default_size((340.0 * ai_t).max(16.0))
-                .size_range(16.0..=520.0)
+                .resizable(true)
+                .default_size(340.0)
+                .size_range(220.0..=520.0)
                 .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }))
                 .show(ui, |ui| self.ui_ai_panel(ui, ctx, pal));
         }
@@ -3208,7 +3183,7 @@ impl TexCraftApp {
                         .id_salt("pdf_scroll_area")
                         .auto_shrink([false, false]);
                     if let Some(old_w) = prev_disp_w {
-                        if (old_w - cur_disp_w).abs() > 0.5 && old_w > 0.0 {
+                        if (old_w - cur_disp_w).abs() > 0.5 && old_w > 0.0 && prev_scroll_y > 4.0 {
                             sa = sa.vertical_scroll_offset(prev_scroll_y * (cur_disp_w / old_w));
                         }
                     }
