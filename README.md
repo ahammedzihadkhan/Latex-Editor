@@ -17,17 +17,34 @@ An AI-powered local LaTeX desktop editor laid out like Overleaf with a geometric
 | **Extras** | Edit History, Google Drive sync, Overleaf ZIP & URL template import, PDF history, NN diagram builder | Templates gallery |
 | **Cost** | Free and open source (GPL-3.0) | Free tier, paid plans |
 
-## Install & Run
+## Setup Guide (Windows)
 
-### Option 1: Windows Installer (`inkTeX-Setup.exe`)
-Run `inkTeX-Setup.exe` to install `inkTeX.exe` into `%LOCALAPPDATA%\Programs\inkTeX\` (no admin rights required) with Desktop and Start Menu shortcuts.
+### Option 1: One-Click Installer (`inkTeX-Setup.exe`) — Recommended
+1. Download [`inkTeX-Setup.exe`](https://github.com/ahammedzihadkhan/Latex-Editor/raw/main/inkTeX-Setup.exe) from this repository (includes both **inkTeX** and the **Tectonic LaTeX compiler**).
+2. Double-click `inkTeX-Setup.exe` and click **Yes** when prompted.
+   - If Windows SmartScreen appears, click **More info → Run anyway**.
+   - No administrator rights are required.
+3. The installer will:
+   - Install `inkTeX.exe` to `%LOCALAPPDATA%\Programs\inkTeX\`.
+   - Install `tectonic.exe` to `%LOCALAPPDATA%\texcraft-ai\`.
+   - Add **inkTeX** shortcuts to your **Desktop** and **Start Menu**.
+   - Register **inkTeX** in Windows **Installed Apps** so you can uninstall it anytime.
+4. Launch **inkTeX** from your Desktop shortcut. Your LaTeX projects are saved in `Documents\TeX Projects` by default.
 
-### Option 2: Build from Source
+### Option 2: Portable Executable (`inkTeX.exe`)
+1. Download [`inkTeX.exe`](https://github.com/ahammedzihadkhan/Latex-Editor/raw/main/inkTeX.exe) and run it directly anywhere.
+2. On first **Recompile**, inkTeX uses any installed LaTeX compiler (`tectonic`, `latexmk`, or `pdflatex`) or automatically downloads **Tectonic** to `%LOCALAPPDATA%\texcraft-ai\`.
+
+### Option 3: Build from Source
 Requires Rust and Visual Studio C++ Build Tools:
 ```powershell
 cargo build --release
 ```
 The compiled binary is `target/release/inktex.exe` (with `app.ico` and `logo.png` embedded). Copy it to `inkTeX.exe` and run directly, or use `Run-inkTeX.bat` / `Run-inkTeX-Silent.vbs` (and `Stop-inkTeX.bat` to close it).
+
+### Optional: AI Setup (Claude, Gemini, or Local Ollama)
+- **API Keys**: Open **AI → Settings & Key...** inside inkTeX to enter your **Gemini** or **Claude** API key (or sign in with Google OAuth).
+- **Free & Local (Ollama)**: Install [Ollama](https://ollama.com) and pull a model (e.g., `ollama pull llama3.2`); it appears automatically in the AI model selector.
 
 Other ways to launch:
 ```powershell
