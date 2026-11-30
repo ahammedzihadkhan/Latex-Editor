@@ -1,8 +1,8 @@
 # inkTeX (Pure Rust Desktop LaTeX Editor)
 
-An AI-powered local LaTeX desktop editor laid out like Overleaf with a geometric drafting design aesthetic. It features a collapsible file tree, syntax-highlighted code editor, live PDF preview with SyncTeX, Edit History, Google Drive sync, and built-in AI Assist (Claude, Gemini, or local Ollama models).
+An AI-powered local LaTeX desktop editor laid out like Overleaf with a geometric drafting design aesthetic. It features a collapsible file tree, syntax-highlighted code editor, live PDF preview with SyncTeX, Edit History, and built-in AI Assist (Claude, Gemini, or local Ollama models).
 
-
+![inkTeX Home Screen](docs/screenshots/home.png)
 
 ## Why inkTeX?
 
