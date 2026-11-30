@@ -163,6 +163,31 @@ pub fn toggle_comment(text: &mut String, sel_range: Option<(usize, usize)>) {
     text.replace_range(line_start..line_end, &new_lines.join("\n"));
 }
 
+pub fn indent_selection(text: &mut String, sel_range: Option<(usize, usize)>, add: bool) {
+    let char_count = text.chars().count();
+    let (s, e) = sel_range.unwrap_or((0, 0));
+    let byte_s = char_to_byte(text, s.min(e).min(char_count));
+    let byte_e = char_to_byte(text, s.max(e).min(char_count));
+    let line_start = text[..byte_s].rfind('\n').map_or(0, |p| p + 1);
+    let line_end = text[byte_e..].find('\n').map_or(text.len(), |p| byte_e + p);
+    let block = text[line_start..line_end].to_string();
+    let new_lines: Vec<String> = block
+        .split('\n')
+        .map(|l| {
+            if add {
+                format!("  {l}")
+            } else {
+                l.strip_prefix("  ")
+                    .or_else(|| l.strip_prefix('\t'))
+                    .or_else(|| l.strip_prefix(' '))
+                    .unwrap_or(l)
+                    .to_string()
+            }
+        })
+        .collect();
+    text.replace_range(line_start..line_end, &new_lines.join("\n"));
+}
+
 pub fn char_to_byte(s: &str, char_idx: usize) -> usize {
     s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
 }

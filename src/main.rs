@@ -27,6 +27,11 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!("{info}\n{bt}");
+        let _ = fs::write(env::temp_dir().join("inktex_crash.log"), &msg);
+    }));
     let dir = match env::args().nth(1) {
         Some(d) => std::path::absolute(d).expect("bad folder path"),
         None => {

@@ -1,17 +1,17 @@
 use crate::backend::{
-    ask_ai, builtin_google_client, chat_stream, compile_tex, get_claude_key, get_gemini_auth, get_gemini_key, google_oauth_info, history,
-    import_zip, inject_project_context, list_projects, log_event, make_diagram, model_list,
-    new_project, ollama_models, parse_file_edits, profile, project_dir, read_log, safe_path,
+    ask_ai, builtin_google_client, chat_stream, compile_tex, delete_template, get_claude_key, get_gemini_auth, get_gemini_key, google_oauth_info, history,
+    import_template_from_url, import_zip, inject_project_context, list_projects, list_templates, load_edit_history, log_event, make_diagram, model_list,
+    new_project, ollama_models, parse_file_edits, parse_google_client_json, profile, project_dir, read_log, record_edit_history, safe_path,
     save_asset, save_claude_key, save_gemini_key, save_profile, sign_out_claude, sign_out_google, start_google_oauth_login,
-    strip_fences, synctex, walk, CLAUDE_MODELS, GEMINI_MODELS, LOGO, WRITE_SYSTEM,
+    strip_fences, synctex, walk, EditHistoryEntry, CLAUDE_MODELS, EDIT_HISTORY_KEEP, GEMINI_MODELS, LOGO, WRITE_SYSTEM,
 };
 use crate::editor::{
-    char_of_line, ensure_package, highlight_latex, insert_at_cursor, line_col_of_char,
-    toggle_comment, wrap_selection,
+    char_of_line, ensure_package, highlight_latex, indent_selection, insert_at_cursor,
+    line_col_of_char, toggle_comment, wrap_selection,
 };
 use crate::gdrive::{
     link_drive_folder, load_drive_meta, share_drive_folder, sync_project_with_drive,
-    DriveSyncReport,
+    sync_project_with_local_folder, DriveSyncReport,
 };
 use crate::pdf::{render_pdf_file, RenderedPage};
 use crate::theme::{install_fonts, paint_glass_backdrop, ThemeKind, ThemePalette};
@@ -80,6 +80,7 @@ enum BgResult {
     Thumb { key: String, stamp: u64, image: Option<ColorImage> },
     DriveSynced(Result<DriveSyncReport, String>),
     DriveShared(Result<String, String>),
+    TemplateImported(Result<String, String>),
 }
 
 pub struct TexCraftApp {
@@ -128,12 +129,23 @@ pub struct TexCraftApp {
     show_new_proj_dlg: bool,
     new_proj_name: String,
     new_proj_template: String,
+    show_templates_dlg: bool,
+    tpl_import_name: String,
+    tpl_import_url: String,
+    tpl_busy: bool,
+    tpl_err: String,
+    templates_cache: Vec<(String, bool)>,
     confirm_delete_proj: Option<String>,
     show_logs_dlg: bool,
     logs_cache: Vec<Value>,
+    show_edit_history: bool,
+    edit_history: Vec<EditHistoryEntry>,
+    edit_history_idx: usize,
+    edit_history_current_only: bool,
 
     // Editor state
     view_mode: ViewMode,
+    split_ratio: f32,
     files: Vec<String>,
     collapsed_dirs: BTreeSet<String>,
     current_file: String,
@@ -290,11 +302,22 @@ impl TexCraftApp {
             show_new_proj_dlg: false,
             new_proj_name: String::new(),
             new_proj_template: "blank".into(),
+            show_templates_dlg: false,
+            tpl_import_name: String::new(),
+            tpl_import_url: String::new(),
+            tpl_busy: false,
+            tpl_err: String::new(),
+            templates_cache: list_templates(),
             confirm_delete_proj: None,
             show_logs_dlg: false,
             logs_cache: vec![],
+            show_edit_history: false,
+            edit_history: vec![],
+            edit_history_idx: 0,
+            edit_history_current_only: false,
 
             view_mode: ViewMode::Split,
+            split_ratio: 0.5,
             files: vec![],
             collapsed_dirs: BTreeSet::new(),
             current_file: String::new(),
@@ -466,6 +489,7 @@ impl TexCraftApp {
             f.sort();
             self.files = f;
             self.pdf_history = history(root);
+            self.edit_history = load_edit_history(root);
         }
     }
 
@@ -529,10 +553,35 @@ impl TexCraftApp {
                 }
                 match fs::write(&p, &self.code_text) {
                     Ok(_) => {
+                        if let Some(entry) = record_edit_history(root, &self.current_file, &self.saved_text, &self.code_text) {
+                            self.edit_history.insert(0, entry);
+                            self.edit_history.truncate(EDIT_HISTORY_KEEP);
+                            self.edit_history_idx = 0;
+                        }
                         self.saved_text = self.code_text.clone();
                         self.last_edit_time = None;
                     }
                     Err(e) => self.set_status(format!("Save failed: {e}"), true),
+                }
+            }
+            Err(e) => self.set_status(e, true),
+        }
+    }
+
+    fn download_current_pdf(&mut self) {
+        let Some(pdf_rel) = &self.current_pdf_rel else {
+            self.set_status("Compile a PDF first to download.", true);
+            return;
+        };
+        let Some(root) = &self.open_project_root else { return };
+        match safe_path(root, pdf_rel) {
+            Ok(src) => {
+                let default_name = src.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "document.pdf".into());
+                if let Some(dest) = rfd::FileDialog::new().set_file_name(&default_name).add_filter("PDF", &["pdf"]).save_file() {
+                    match fs::copy(&src, &dest) {
+                        Ok(_) => self.set_status(format!("Downloaded {}", dest.display()), false),
+                        Err(e) => self.set_status(format!("Download failed: {e}"), true),
+                    }
                 }
             }
             Err(e) => self.set_status(e, true),
@@ -619,7 +668,7 @@ impl TexCraftApp {
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let pages = render_pdf_file(&path, 2.0, usize::MAX);
+            let pages = render_pdf_file(&path, 1.5, usize::MAX);
             let _ = tx.send(BgResult::PdfRendered { path: rel_owned, pages });
             ctx_clone.request_repaint();
         });
@@ -1056,6 +1105,19 @@ impl TexCraftApp {
                         self.set_status(e, true);
                     }
                 },
+                BgResult::TemplateImported(res) => {
+                    self.tpl_busy = false;
+                    match res {
+                        Ok(name) => {
+                            self.tpl_import_name.clear();
+                            self.tpl_import_url.clear();
+                            self.tpl_err.clear();
+                            self.templates_cache = list_templates();
+                            self.set_status(format!("Imported template '{name}'"), false);
+                        }
+                        Err(e) => self.tpl_err = e,
+                    }
+                }
             }
         }
     }
@@ -1066,12 +1128,30 @@ impl TexCraftApp {
         }
         let Some(root) = self.open_project_root.clone() else { return };
         let Some(proj) = self.open_project.clone() else { return };
+        let meta = load_drive_meta(&root);
+        let has_local = meta["local_sync_dir"].as_str().is_some_and(|s| !s.is_empty());
+        if !has_local && self.google_signed_in_email.is_none() {
+            self.show_share_dlg = true;
+            let msg = "Pick a Google Drive / OneDrive sync folder or sign in with Google OAuth.".to_string();
+            self.drive_msg = msg.clone();
+            self.set_status(msg, true);
+            return;
+        }
         self.save_current_file();
         self.drive_syncing = true;
         let tx = self.bg_tx.clone();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            let res = sync_project_with_drive(&root, &proj);
+            let res = if let Some(local_dir) = meta["local_sync_dir"].as_str().filter(|s| !s.is_empty()) {
+                sync_project_with_local_folder(&root, std::path::Path::new(local_dir)).map(|(up, down)| DriveSyncReport {
+                    folder_id: meta["folder_id"].as_str().unwrap_or("").to_string(),
+                    uploaded: up,
+                    downloaded: down,
+                    share_url: local_dir.to_string(),
+                })
+            } else {
+                sync_project_with_drive(&root, &proj)
+            };
             let _ = tx.send(BgResult::DriveSynced(res));
             ctx_c.request_repaint();
         });
@@ -1105,6 +1185,65 @@ impl TexCraftApp {
             self.last_typing = None;
             self.set_status("Redone", false);
         }
+    }
+
+    fn paint_logo_loader(&self, ui: &mut Ui, size: f32, label: &str, pal: ThemePalette) {
+        let t = ui.input(|i| i.time);
+        ui.ctx().request_repaint();
+        if label.is_empty() {
+            let tilt = -std::f32::consts::FRAC_PI_4 * 3.0 + (t * 6.5).sin() as f32 * 0.1;
+            if let Some(tex) = &self.logo_tex {
+                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(size)).rotate(tilt, Vec2::splat(0.5)));
+            } else {
+                ui.add(egui::Spinner::new().size(size));
+            }
+            return;
+        }
+        // Pen-writing animation: tilted nib glides along a flowing wavy ink stroke
+        let phase = (t as f32 * 0.72).fract();
+        let draw_t = (phase / 0.85).min(1.0); // brief pause at end before next stroke
+        let fade = if phase > 0.85 { (1.0 - (phase - 0.85) / 0.15).clamp(0.0, 1.0) } else { 1.0 };
+        let track_w = 170.0;
+        let area_h = size + 34.0;
+        let ink_col = (if pal.is_dark { pal.text } else { Color32::from_rgb(20, 22, 26) }).gamma_multiply(fade);
+        ui.vertical_centered(|ui| {
+            let (area_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, area_h), Sense::hover());
+            let stroke_left = area_rect.left() + 18.0;
+            let stroke_w = track_w - 64.0;
+            let base_y = area_rect.bottom() - 14.0;
+
+            let wave_pt = |u: f32| -> egui::Pos2 {
+                let x = stroke_left + u * stroke_w;
+                let y = base_y - (u * std::f32::consts::TAU * 1.4).sin() * (11.0 * (1.0 - 0.25 * u));
+                egui::pos2(x, y)
+            };
+
+            let steps = 40;
+            let max_step = ((draw_t * steps as f32).ceil() as usize).max(1);
+            let mut pts = Vec::with_capacity(max_step + 1);
+            for i in 0..=max_step {
+                let u = (i as f32 / steps as f32).min(draw_t);
+                pts.push(wave_pt(u));
+            }
+            if pts.len() >= 2 {
+                ui.painter().add(egui::Shape::line(pts, Stroke::new(3.5, ink_col)));
+            }
+
+            let tip = wave_pt(draw_t);
+            let wobble = (t * 10.0).sin() as f32 * 0.08;
+            // Rotate logo so nib tip points down-left onto the ink trail (body up-right at ~45 deg)
+            let angle = -std::f32::consts::FRAC_PI_4 * 3.0 + wobble;
+            let nib_center = tip + Vec2::new(size * 0.34, -size * 0.34);
+            let nib_rect = egui::Rect::from_center_size(nib_center, Vec2::splat(size));
+            if let Some(tex) = &self.logo_tex {
+                egui::Image::new(tex)
+                    .tint(Color32::WHITE.gamma_multiply(fade))
+                    .rotate(angle, Vec2::splat(0.5))
+                    .paint_at(ui, nib_rect);
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(label).size(13.0).color(pal.muted));
+        });
     }
 
     fn apply_file_edit(&mut self, rel_path: &str, new_content: &str) -> Result<(), String> {
@@ -1225,7 +1364,7 @@ impl eframe::App for TexCraftApp {
         // Merged title + menu bar (VS Code style; the window is frameless)
         egui::Panel::top("top_bar")
             .frame(pal.glass_panel_frame(Margin { left: 10, right: 0, top: 0, bottom: 0 }))
-            .exact_size(34.0)
+            .exact_size(38.0)
             .show(ui, |ui| self.ui_top_bar(ui, &ctx, pal));
 
         // Bottom Status Bar (Glass)
@@ -1259,15 +1398,48 @@ impl eframe::App for TexCraftApp {
 impl TexCraftApp {
     fn ui_top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
         let bar = ui.max_rect();
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             if let Some(tex) = &self.logo_tex {
-                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(18.0 * self.icon_scale)).corner_radius(CornerRadius::same(4)));
+                let sz = Vec2::splat(30.0 * self.icon_scale);
+                let (rect, r) = ui.allocate_exact_size(sz, Sense::click());
+                let active_home = self.open_project.is_some();
+                let pop = ui.ctx().animate_bool_responsive(r.id.with("logo_pop"), r.hovered() && active_home);
+                if r.hovered() && active_home {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if ui.is_rect_visible(rect) {
+                    let lift = -1.5 * pop;
+                    if pop > 0.01 {
+                        let shadow = rect.expand(2.0).translate(Vec2::new(0.0, 1.5));
+                        ui.painter().rect_filled(shadow, CornerRadius::same(7), Color32::from_black_alpha((32.0 * pop) as u8));
+                        let pill = rect.expand(2.0).translate(Vec2::new(0.0, lift));
+                        ui.painter().rect(
+                            pill,
+                            CornerRadius::same(7),
+                            pal.surface_hover,
+                            Stroke::new(1.0, pal.accent.gamma_multiply(0.5 * pop)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let img_rect = rect.translate(Vec2::new(0.0, lift));
+                    egui::Image::new(tex)
+                        .corner_radius(CornerRadius::same(5))
+                        .paint_at(ui, img_rect);
+                }
+                let r = if active_home { r.on_hover_text("Projects Home") } else { r };
+                if r.clicked() && active_home {
+                    self.save_current_file();
+                    self.open_project = None;
+                    self.open_project_root = None;
+                    self.projects = list_projects();
+                }
             }
             ui.add_space(2.0);
 
-            let mut menus_end = bar.left();
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
+            let menus_end;
+            let prev_spacing_x = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 2.0;
+            top_menu_button(ui, pal, "File", |ui| {
                     if self.open_project.is_some() {
                         if ui.button("Projects Home").clicked() {
                             self.save_current_file();
@@ -1276,9 +1448,31 @@ impl TexCraftApp {
                             self.projects = list_projects();
                             ui.close();
                         }
-                        if ui.button("New File...").clicked() {
+                        if ui.button("New file...").clicked() {
                             self.new_file_name.clear();
                             self.show_new_file_dlg = true;
+                            ui.close();
+                        }
+                        if ui.button("New folder...").clicked() {
+                            self.new_file_name = "folder/file.tex".into();
+                            self.show_new_file_dlg = true;
+                            ui.close();
+                        }
+                        if ui.button("Upload file...").clicked() {
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                if let Some(root) = self.open_project_root.clone() {
+                                    for p in paths {
+                                        if let Ok(bytes) = fs::read(&p) {
+                                            let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                                            match save_asset(&root, &fname, &bytes) {
+                                                Ok(rel) => self.set_status(format!("Uploaded {rel}"), false),
+                                                Err(e) => self.set_status(e, true),
+                                            }
+                                        }
+                                    }
+                                    self.refresh_project_files();
+                                }
+                            }
                             ui.close();
                         }
                         if ui.button("Save  (Ctrl+S)").clicked() {
@@ -1286,21 +1480,65 @@ impl TexCraftApp {
                             self.set_status("Saved", false);
                             ui.close();
                         }
-                        if let Some(pdf_rel) = self.current_pdf_rel.clone() {
-                            if ui.button("Export PDF...").clicked() {
-                                if let Some(root) = &self.open_project_root {
-                                    if let Ok(src) = safe_path(root, &pdf_rel) {
-                                        let default_name = format!("{}.pdf", self.open_project.as_deref().unwrap_or("paper"));
-                                        if let Some(dest) = rfd::FileDialog::new().set_file_name(&default_name).add_filter("PDF", &["pdf"]).save_file() {
-                                            match fs::copy(&src, &dest) {
-                                                Ok(_) => self.set_status(format!("Exported PDF to {}", dest.display()), false),
-                                                Err(e) => self.set_status(format!("Export failed: {e}"), true),
+                        if ui.button("Edit History...").clicked() {
+                            self.show_edit_history = true;
+                            self.edit_history_idx = 0;
+                            ui.close();
+                        }
+                        if !self.current_file.is_empty() && ui.button("Save As...").clicked() {
+                            let default_name = std::path::Path::new(&self.current_file)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "main.tex".into());
+                            if let Some(dest) = rfd::FileDialog::new().set_file_name(&default_name).add_filter("TeX / Bib", &["tex", "bib", "sty", "cls", "txt"]).save_file() {
+                                match fs::write(&dest, &self.code_text) {
+                                    Ok(_) => self.set_status(format!("Saved as {}", dest.display()), false),
+                                    Err(e) => self.set_status(format!("Save As failed: {e}"), true),
+                                }
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Word count").clicked() {
+                            let words = self.code_text.split_whitespace().count();
+                            let chars = self.code_text.chars().count();
+                            let lines = self.code_text.lines().count();
+                            self.set_status(format!("{}: {words} words · {chars} chars · {lines} lines", self.current_file), false);
+                            ui.close();
+                        }
+                        ui.menu_button("Download", |ui| {
+                            if let Some(pdf_rel) = self.current_pdf_rel.clone() {
+                                if ui.button("PDF...").clicked() {
+                                    if let Some(root) = &self.open_project_root {
+                                        if let Ok(src) = safe_path(root, &pdf_rel) {
+                                            let default_name = format!("{}.pdf", self.open_project.as_deref().unwrap_or("paper"));
+                                            if let Some(dest) = rfd::FileDialog::new().set_file_name(&default_name).add_filter("PDF", &["pdf"]).save_file() {
+                                                match fs::copy(&src, &dest) {
+                                                    Ok(_) => self.set_status(format!("Exported PDF to {}", dest.display()), false),
+                                                    Err(e) => self.set_status(format!("Export failed: {e}"), true),
+                                                }
                                             }
                                         }
                                     }
+                                    ui.close();
+                                }
+                            }
+                            if !self.current_file.is_empty() && ui.button("Current .tex source...").clicked() {
+                                let default_name = std::path::Path::new(&self.current_file)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "main.tex".into());
+                                if let Some(dest) = rfd::FileDialog::new().set_file_name(&default_name).add_filter("TeX", &["tex", "bib"]).save_file() {
+                                    let _ = fs::write(&dest, &self.code_text);
+                                    self.set_status(format!("Saved source to {}", dest.display()), false);
                                 }
                                 ui.close();
                             }
+                        });
+                        if ui.button("Settings").clicked() {
+                            self.profile_err.clear();
+                            self.show_profile_dlg = true;
+                            ui.close();
                         }
                         ui.separator();
                     }
@@ -1328,25 +1566,20 @@ impl TexCraftApp {
                     }
                 });
 
-                ui.menu_button("Edit", |ui| {
-                    if self.open_project.is_some() {
-                        if ui.button("Bold  (\\textbf)").clicked() {
-                            let c = wrap_selection(&mut self.code_text, self.cursor_range, "\\textbf{", "}");
-                            self.cursor_range = Some((c, c));
+                if self.open_project.is_some() {
+                    top_menu_button(ui, pal, "Edit", |ui| {
+                        if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo  (Ctrl+Z)")).clicked() {
+                            self.undo();
                             ui.close();
                         }
-                        if ui.button("Italic  (\\textit)").clicked() {
-                            let c = wrap_selection(&mut self.code_text, self.cursor_range, "\\textit{", "}");
-                            self.cursor_range = Some((c, c));
-                            ui.close();
-                        }
-                        if ui.button("Toggle Comment").clicked() {
-                            toggle_comment(&mut self.code_text, self.cursor_range);
+                        if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo  (Ctrl+Y)")).clicked() {
+                            self.redo();
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Symbols Picker").clicked() {
-                            self.show_symbols_dlg = true;
+                        if ui.button("Toggle Comment  (Ctrl+/)").clicked() {
+                            self.push_undo();
+                            toggle_comment(&mut self.code_text, self.cursor_range);
                             ui.close();
                         }
                         if ui.button("Help me write  (Ctrl+K)").clicked() {
@@ -1354,30 +1587,109 @@ impl TexCraftApp {
                             self.hw_result = None;
                             ui.close();
                         }
-                    } else {
-                        ui.label(RichText::new("Open a project to edit").color(pal.muted));
-                    }
-                });
+                    });
+                }
 
-                ui.menu_button("View", |ui| {
-                    if self.open_project.is_some() {
-                        if ui.selectable_label(self.view_mode == ViewMode::Code, "Code Only").clicked() {
-                            self.view_mode = ViewMode::Code;
+                if self.open_project.is_some() {
+                    top_menu_button(ui, pal, "Insert", |ui| {
+                        ui.menu_button("Math", |ui| {
+                            if ui.button("From text / AI  (Ctrl+K)").clicked() {
+                                self.show_hw_dlg = true;
+                                self.hw_result = None;
+                                ui.close();
+                            }
+                            if ui.button("Inline math  (Ctrl+M)").clicked() {
+                                self.wrap("$", "$");
+                                ui.close();
+                            }
+                            if ui.button("Display math  (Ctrl+Shift+M)").clicked() {
+                                self.wrap_pkg("amsmath", "\n\\begin{equation}\n", "\n\\end{equation}\n");
+                                ui.close();
+                            }
+                        });
+                        if ui.button("Symbol...").clicked() {
+                            self.show_symbols_dlg = true;
                             ui.close();
                         }
-                        if ui.selectable_label(self.view_mode == ViewMode::Split, "Split (Code + PDF)").clicked() {
-                            self.view_mode = ViewMode::Split;
+                        if ui.button("Figure...").clicked() {
+                            self.show_image_dlg = true;
                             ui.close();
                         }
-                        if ui.selectable_label(self.view_mode == ViewMode::Pdf, "PDF Only").clicked() {
-                            self.view_mode = ViewMode::Pdf;
+                        if ui.button("Table...").clicked() {
+                            self.show_table_dlg = true;
+                            ui.close();
+                        }
+                        if ui.button("NN Diagram...").clicked() {
+                            self.show_nn_dlg = true;
                             ui.close();
                         }
                         ui.separator();
-                        if ui.checkbox(&mut self.show_ai_drawer, "AI Assistant Panel  (Ctrl+Shift+L)").clicked() {
+                        if ui.button("Citation  (\\cite)").clicked() {
+                            self.wrap("\\cite{", "}");
                             ui.close();
                         }
-                        if ui.checkbox(&mut self.show_logs_drawer, "Compile Logs Drawer").clicked() {
+                        if ui.button("Link  (\\href)").clicked() {
+                            self.wrap_pkg("hyperref", "\\href{https://}{", "}");
+                            ui.close();
+                        }
+                        if ui.button("Cross reference  (\\ref)").clicked() {
+                            self.wrap("\\ref{", "}");
+                            ui.close();
+                        }
+                        if ui.button("Comment  (%)").clicked() {
+                            self.push_undo();
+                            toggle_comment(&mut self.code_text, self.cursor_range);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Abstract").clicked() {
+                            self.insert_snippet("\\begin{abstract}\n\n\\end{abstract}\n");
+                            ui.close();
+                        }
+                        if ui.button("Keywords").clicked() {
+                            self.insert_snippet("\\textbf{Keywords:} ");
+                            ui.close();
+                        }
+                        if ui.button("Title").clicked() {
+                            self.wrap("\\title{", "}");
+                            ui.close();
+                        }
+                    });
+                }
+
+                top_menu_button(ui, pal, "View", |ui| {
+                    if self.open_project.is_some() {
+                        ui.label(RichText::new("Layout options").size(11.5).color(pal.muted));
+                        if ui.selectable_label(self.view_mode == ViewMode::Split, "Split view").clicked() {
+                            self.view_mode = ViewMode::Split;
+                            ui.close();
+                        }
+                        if ui.selectable_label(self.view_mode == ViewMode::Code, "Editor only").clicked() {
+                            self.view_mode = ViewMode::Code;
+                            ui.close();
+                        }
+                        if ui.selectable_label(self.view_mode == ViewMode::Pdf, "PDF only").clicked() {
+                            self.view_mode = ViewMode::Pdf;
+                            ui.close();
+                        }
+                        if ui.button("Focus mode").clicked() {
+                            self.show_files_drawer = false;
+                            self.show_ai_drawer = false;
+                            self.show_logs_drawer = false;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.checkbox(&mut self.show_files_drawer, "Show File Tree").clicked() {
+                            ui.close();
+                        }
+                        if ui.checkbox(&mut self.show_ai_drawer, "Show AI Assistant  (Ctrl+Shift+L)").clicked() {
+                            ui.close();
+                        }
+                        if ui.checkbox(&mut self.show_logs_drawer, "Show Compile Logs").clicked() {
+                            ui.close();
+                        }
+                        if ui.checkbox(&mut self.show_edit_history, "Show Edit History").clicked() {
+                            self.edit_history_idx = 0;
                             ui.close();
                         }
                         ui.separator();
@@ -1420,24 +1732,69 @@ impl TexCraftApp {
                 });
 
                 if self.open_project.is_some() {
-                    ui.menu_button("Compile", |ui| {
-                        if ui.button("Recompile PDF  (Ctrl+Enter)").clicked() {
-                            self.trigger_compile();
+                    top_menu_button(ui, pal, "Format", |ui| {
+                        if ui.button("Bold  (Ctrl+B)").clicked() {
+                            self.wrap("\\textbf{", "}");
                             ui.close();
                         }
-                        if ui.button("Insert NN Diagram...").clicked() {
-                            self.show_nn_dlg = true;
+                        if ui.button("Italics  (Ctrl+I)").clicked() {
+                            self.wrap("\\textit{", "}");
+                            ui.close();
+                        }
+                        if ui.button("Underline  (Ctrl+U)").clicked() {
+                            self.wrap("\\underline{", "}");
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Bullet list").clicked() {
+                            self.insert_snippet("\\begin{itemize}\n  \\item \n\\end{itemize}\n");
+                            ui.close();
+                        }
+                        if ui.button("Numbered list").clicked() {
+                            self.insert_snippet("\\begin{enumerate}\n  \\item \n\\end{enumerate}\n");
+                            ui.close();
+                        }
+                        if ui.button("Increase indentation").clicked() {
+                            self.push_undo();
+                            indent_selection(&mut self.code_text, self.cursor_range, true);
+                            ui.close();
+                        }
+                        if ui.button("Decrease indentation").clicked() {
+                            self.push_undo();
+                            indent_selection(&mut self.code_text, self.cursor_range, false);
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Paragraph styles").size(11.5).color(pal.muted));
+                        if ui.button("Section  (Ctrl+1)").clicked() {
+                            self.wrap("\\section{", "}");
+                            ui.close();
+                        }
+                        if ui.button("Subsection  (Ctrl+2)").clicked() {
+                            self.wrap("\\subsection{", "}");
+                            ui.close();
+                        }
+                        if ui.button("Subsubsection  (Ctrl+3)").clicked() {
+                            self.wrap("\\subsubsection{", "}");
+                            ui.close();
+                        }
+                        if ui.button("Paragraph").clicked() {
+                            self.wrap("\\paragraph{", "}");
+                            ui.close();
+                        }
+                        if ui.button("Subparagraph").clicked() {
+                            self.wrap("\\subparagraph{", "}");
                             ui.close();
                         }
                     });
 
-                    ui.menu_button("Cloud", |ui| {
-                        if ui.button("Sync with Google Drive Now").clicked() {
+                    top_menu_button(ui, pal, "Cloud", |ui| {
+                        if ui.button("Sync Now").clicked() {
                             self.trigger_drive_sync(ctx);
                             ui.close();
                         }
                         ui.checkbox(&mut self.live_sync, "Live Auto-Sync (12s)");
-                        if ui.button("Share / Connect Drive Folder...").clicked() {
+                        if ui.button("Share / Connect Folder...").clicked() {
                             if let Some(root) = &self.open_project_root {
                                 let meta = load_drive_meta(root);
                                 self.drive_folder_id = meta["folder_id"].as_str().unwrap_or("").to_string();
@@ -1451,7 +1808,7 @@ impl TexCraftApp {
                     });
                 }
 
-                ui.menu_button("AI", |ui| {
+                top_menu_button(ui, pal, "AI", |ui| {
                     if ui.button("Sign in...").clicked() {
                         self.profile_err.clear();
                         self.show_login = true;
@@ -1471,7 +1828,7 @@ impl TexCraftApp {
                     }
                 });
 
-                ui.menu_button("Help", |ui| {
+                top_menu_button(ui, pal, "Help", |ui| {
                     if ui.button("Activity Logs").clicked() {
                         self.logs_cache = read_log();
                         self.show_logs_dlg = true;
@@ -1483,9 +1840,8 @@ impl TexCraftApp {
                         ui.close();
                     }
                 });
-                // MenuBar reserves the full row width, so take the cursor after the last menu instead.
-                menus_end = ui.cursor().min.x;
-            });
+            menus_end = ui.cursor().min.x;
+            ui.spacing_mut().item_spacing.x = prev_spacing_x;
 
             // Right side: window controls, then project quick actions; the gap left over is the drag area.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1505,6 +1861,9 @@ impl TexCraftApp {
                 ui.add_space(6.0);
 
                 if self.open_project.is_some() {
+                    if self.compiling || self.pdf_rendering {
+                        self.paint_logo_loader(ui, 16.0 * self.icon_scale, "", pal);
+                    }
                     let recompile_lbl = if self.compiling { "Compiling..." } else { "Recompile" };
                     let recompile_btn = egui::Button::new(RichText::new(recompile_lbl).color(Color32::WHITE).size(12.0))
                         .fill(pal.green)
@@ -1512,20 +1871,24 @@ impl TexCraftApp {
                     if ui.add_enabled(!self.compiling, recompile_btn).on_hover_text("Ctrl+Enter").clicked() {
                         self.trigger_compile();
                     }
-                    if ui.add(egui::Button::new(RichText::new(if self.drive_syncing { "Syncing..." } else { "Sync" }).size(12.0)).frame(false)).clicked() {
+                    if pop_bar_button(ui, pal, if self.drive_syncing { "Syncing..." } else { "Sync" }, 12.0, false, pal.text).clicked() {
                         self.trigger_drive_sync(ctx);
                     }
                     ui.separator();
                     for (m, lbl) in [(ViewMode::Pdf, "PDF"), (ViewMode::Split, "Split"), (ViewMode::Code, "Code")] {
-                        if ui.selectable_label(self.view_mode == m, RichText::new(lbl).size(12.0)).clicked() {
+                        if pop_bar_button(ui, pal, lbl, 12.0, self.view_mode == m, pal.text).clicked() {
                             self.view_mode = m;
                         }
                     }
                     ui.separator();
-                    if ui.selectable_label(self.show_ai_drawer, RichText::new("AI").size(12.0)).on_hover_text("Ctrl+Shift+L").clicked() {
+                    if pop_bar_button(ui, pal, "AI", 12.0, self.show_ai_drawer, pal.text).on_hover_text("Ctrl+Shift+L").clicked() {
                         self.show_ai_drawer = !self.show_ai_drawer;
                     }
-                    if ui.selectable_label(self.show_files_drawer, RichText::new("Files").size(12.0)).clicked() {
+                    if pop_bar_button(ui, pal, "History", 12.0, self.show_edit_history, pal.text).on_hover_text("Edit History").clicked() {
+                        self.show_edit_history = !self.show_edit_history;
+                        self.edit_history_idx = 0;
+                    }
+                    if pop_bar_button(ui, pal, "Files", 12.0, self.show_files_drawer, pal.text).clicked() {
                         self.show_files_drawer = !self.show_files_drawer;
                     }
                 }
@@ -1606,7 +1969,7 @@ impl TexCraftApp {
                     ui.set_width(card_w);
                     ui.vertical_centered(|ui| {
                         if let Some(tex) = &self.logo_tex {
-                            ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(52.0)).corner_radius(CornerRadius::same(12)));
+                            ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(68.0)).corner_radius(CornerRadius::same(14)));
                         }
                         ui.add_space(8.0);
                         ui.label(RichText::new("Welcome to inkTeX").size(22.0).color(pal.text));
@@ -1720,7 +2083,7 @@ impl TexCraftApp {
             // Hero header: big logo + name, primary actions on the right.
             ui.horizontal(|ui| {
                 if let Some(tex) = &self.logo_tex {
-                    ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(76.0)).corner_radius(CornerRadius::same(18)));
+                    ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(92.0)).corner_radius(CornerRadius::same(20)));
                     ui.add_space(14.0);
                 }
                 ui.vertical(|ui| {
@@ -1740,15 +2103,10 @@ impl TexCraftApp {
                         self.new_proj_template = "blank".into();
                         self.show_new_proj_dlg = true;
                     }
-                    if ui.add(egui::Button::new("+ Resume").min_size(Vec2::new(0.0, 34.0))).clicked() {
-                        match new_project("", "resume") {
-                            Ok(n) => {
-                                log_event(&n, "New project", true, "Resume template");
-                                self.projects = list_projects();
-                                to_open = Some(n);
-                            }
-                            Err(e) => self.set_status(e, true),
-                        }
+                    if ui.add(egui::Button::new("Templates").min_size(Vec2::new(0.0, 34.0))).clicked() {
+                        self.templates_cache = list_templates();
+                        self.tpl_err.clear();
+                        self.show_templates_dlg = true;
                     }
                     if ui.add(egui::Button::new("Upload ZIP").min_size(Vec2::new(0.0, 34.0))).clicked() {
                         if let Some(path) = rfd::FileDialog::new().add_filter("ZIP Archive", &["zip"]).pick_file() {
@@ -2082,7 +2440,7 @@ impl TexCraftApp {
                 .resizable(self.show_files_drawer)
                 .default_size((220.0 * files_t).max(16.0))
                 .size_range(16.0..=360.0)
-                .frame(pal.glass_panel_frame(Margin::same(10)))
+                .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }))
                 .show(ui, |ui| self.ui_file_tree(ui, ctx, pal));
         }
 
@@ -2092,7 +2450,7 @@ impl TexCraftApp {
                 .resizable(self.show_ai_drawer)
                 .default_size((340.0 * ai_t).max(16.0))
                 .size_range(16.0..=520.0)
-                .frame(pal.glass_panel_frame(Margin::same(10)))
+                .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }))
                 .show(ui, |ui| self.ui_ai_panel(ui, ctx, pal));
         }
 
@@ -2117,11 +2475,25 @@ impl TexCraftApp {
                     }
                     ViewMode::Split => {
                         let avail = ui.available_size();
-                        ui.columns(2, |cols| {
-                            cols[0].set_min_height(avail.y);
-                            self.ui_code_pane(&mut cols[0], pal);
-                            cols[1].set_min_height(avail.y);
-                            self.ui_pdf_pane(&mut cols[1], ctx, pal);
+                        let gap = 6.0;
+                        let left_w = ((avail.x - gap) * self.split_ratio).max(160.0).min(avail.x - gap - 160.0);
+                        let right_w = (avail.x - gap - left_w).max(160.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.allocate_ui_with_layout(Vec2::new(left_w, avail.y), Layout::top_down(Align::Min), |ui| self.ui_code_pane(ui, pal));
+                            let (sep_rect, sep_resp) = ui.allocate_exact_size(Vec2::new(gap, avail.y), Sense::click_and_drag());
+                            if sep_resp.hovered() || sep_resp.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            }
+                            if sep_resp.dragged() {
+                                self.split_ratio = (self.split_ratio + sep_resp.drag_delta().x / (avail.x - gap).max(1.0)).clamp(0.2, 0.8);
+                            }
+                            if sep_resp.double_clicked() {
+                                self.split_ratio = 0.5;
+                            }
+                            let line_col = if sep_resp.hovered() || sep_resp.dragged() { pal.accent } else { pal.muted.gamma_multiply(0.6) };
+                            ui.painter().vline(sep_rect.center().x, sep_rect.y_range(), Stroke::new(if sep_resp.hovered() || sep_resp.dragged() { 2.5 } else { 1.5 }, line_col));
+                            ui.allocate_ui_with_layout(Vec2::new(right_w, avail.y), Layout::top_down(Align::Min), |ui| self.ui_pdf_pane(ui, ctx, pal));
                         });
                     }
                 }
@@ -2132,9 +2504,6 @@ impl TexCraftApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("FILES").strong().size(12.0).color(pal.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("×").on_hover_text("Hide Files panel").clicked() {
-                    self.show_files_drawer = false;
-                }
                 if ui.small_button("Upload").on_hover_text("Upload image or .tex/.bib file").clicked() {
                     if let Some(paths) = rfd::FileDialog::new().pick_files() {
                         if let Some(root) = self.open_project_root.clone() {
@@ -2176,7 +2545,7 @@ impl TexCraftApp {
         let mut rename_req: Option<String> = None;
         let mut delete_req: Option<String> = None;
 
-        ScrollArea::vertical().id_salt("file_tree_scroll").show(ui, |ui| {
+        ScrollArea::vertical().id_salt("file_tree_scroll").auto_shrink([false, false]).show(ui, |ui| {
             for f in &root_files {
                 self.render_file_row(ui, pal, f, f, &mut clicked_file, &mut rename_req, &mut delete_req);
             }
@@ -2321,8 +2690,7 @@ impl TexCraftApp {
         ui.horizontal(|ui| {
             for (i, tab) in ["Home", "Insert", "References"].into_iter().enumerate() {
                 let sel = self.ribbon_tab == i as u8;
-                let t = RichText::new(tab).size(13.0).color(if sel { pal.accent } else { pal.muted });
-                let r = ui.add(egui::Button::new(if sel { t.strong() } else { t }).frame(false));
+                let r = pop_bar_button(ui, pal, tab, 13.0, false, if sel { pal.accent } else { pal.muted });
                 if sel {
                     ui.painter().hline(r.rect.x_range(), r.rect.bottom() + 1.0, Stroke::new(2.0, pal.accent));
                 }
@@ -2331,15 +2699,11 @@ impl TexCraftApp {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let rec_lbl = if self.compiling { "Compiling..." } else { "Recompile" };
-                let rec_btn = egui::Button::new(RichText::new(rec_lbl).color(Color32::WHITE)).fill(pal.green).stroke(Stroke::NONE);
-                if ui.add_enabled(!self.compiling, rec_btn).on_hover_text("Compile PDF (Ctrl+Enter)").clicked() {
-                    self.trigger_compile();
-                }
-                if ui.add(egui::Button::new(RichText::new("Help me write").color(pal.accent))).on_hover_text("Ctrl+K").clicked() {
+                if pop_bar_button(ui, pal, "Help me write", 12.5, true, pal.accent).on_hover_text("Ctrl+K").clicked() {
                     self.show_hw_dlg = true;
                     self.hw_result = None;
                 }
+                ui.checkbox(&mut self.auto_save, "Auto-save");
             });
         });
         ui.add_space(2.0);
@@ -2412,18 +2776,18 @@ impl TexCraftApp {
                         });
                     });
                     ribbon_group(ui, pal, "Paragraph", |ui| {
-                        if ui.button("• List").on_hover_text("Bulleted list").clicked() {
+                        if pop_bar_button(ui, pal, "• List", 12.0, false, pal.text).on_hover_text("Bulleted list").clicked() {
                             self.insert_snippet("\\begin{itemize}\n  \\item \n\\end{itemize}\n");
                         }
-                        if ui.button("1. List").on_hover_text("Numbered list").clicked() {
+                        if pop_bar_button(ui, pal, "1. List", 12.0, false, pal.text).on_hover_text("Numbered list").clicked() {
                             self.insert_snippet("\\begin{enumerate}\n  \\item \n\\end{enumerate}\n");
                         }
                         for (lbl, tip, env) in [("Left", "Align left (Ctrl+L)", "flushleft"), ("Center", "Center (Ctrl+E)", "center"), ("Right", "Align right (Ctrl+R)", "flushright")] {
-                            if ui.button(lbl).on_hover_text(tip).clicked() {
+                            if pop_bar_button(ui, pal, lbl, 12.0, false, pal.text).on_hover_text(tip).clicked() {
                                 self.wrap(&format!("\n\\begin{{{env}}}\n"), &format!("\n\\end{{{env}}}\n"));
                             }
                         }
-                        if ui.button("% Comment").on_hover_text("Toggle comment (Ctrl+/)").clicked() {
+                        if pop_bar_button(ui, pal, "% Comment", 12.0, false, pal.text).on_hover_text("Toggle comment (Ctrl+/)").clicked() {
                             self.push_undo();
                             toggle_comment(&mut self.code_text, self.cursor_range);
                             self.last_edit_time = Some(Instant::now());
@@ -2561,17 +2925,17 @@ impl TexCraftApp {
     }
 
     fn ui_code_pane(&mut self, ui: &mut Ui, pal: ThemePalette) {
-        Frame::new().fill(pal.bg).inner_margin(Margin::same(8)).show(ui, |ui| {
+        Frame::new().fill(pal.bg).inner_margin(Margin { left: 8, right: 0, top: 8, bottom: 0 }).show(ui, |ui| {
             // Editor tab bar
             ui.horizontal(|ui| {
                 let title = if self.current_file.is_empty() { "No file open" } else { &self.current_file };
                 ui.label(RichText::new(title).strong().size(13.0).color(pal.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
                     if ui.small_button("Save").clicked() {
                         self.save_current_file();
                         self.set_status("Saved", false);
                     }
-                    ui.checkbox(&mut self.auto_save, "Auto-save");
                 });
             });
             ui.separator();
@@ -2597,7 +2961,7 @@ impl TexCraftApp {
                 .map(|e| e.line)
                 .collect();
 
-            ScrollArea::vertical().id_salt("code_scroll").show(ui, |ui| {
+            ScrollArea::vertical().id_salt("code_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     // Line number gutter
                     let mut gutter = String::new();
@@ -2723,36 +3087,65 @@ impl TexCraftApp {
     }
 
     fn ui_pdf_pane(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
-        pal.glass_panel_frame(Margin::same(8)).show(ui, |ui| {
+        pal.glass_panel_frame(Margin { left: 4, right: 0, top: 6, bottom: 0 }).show(ui, |ui| {
             // Preview header
             ui.horizontal(|ui| {
+                ui.add_space(4.0);
                 if let Some((img_name, _)) = &self.preview_image {
-                    ui.label(RichText::new(format!("Image: {img_name}")).strong().size(13.0).color(pal.text));
+                    paint_doc_badge(ui, pal.green, "IMG");
+                    ui.add(egui::Label::new(RichText::new(img_name).strong().size(13.0).color(pal.text)).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Close preview").clicked() {
+                        ui.add_space(6.0);
+                        if pop_bar_button(ui, pal, "Close preview", 12.0, false, pal.text).clicked() {
                             self.preview_image = None;
                         }
                     });
                 } else {
+                    paint_doc_badge(ui, pal.accent, "PDF");
                     let pdf_title = self.current_pdf_rel.as_deref().unwrap_or("No PDF compiled yet");
-                    ui.label(RichText::new(pdf_title).strong().size(13.0).color(pal.text));
+                    ui.add(egui::Label::new(RichText::new(pdf_title).strong().size(13.0).color(pal.text)).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("×").on_hover_text("Hide PDF pane").clicked() {
+                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if pop_bar_button(ui, pal, "×", 13.0, false, pal.muted).on_hover_text("Hide PDF pane").clicked() {
                             self.view_mode = ViewMode::Code;
                         }
-                        let log_lbl = if self.show_logs_drawer { "Hide Logs" } else { "Compile Logs" };
-                        if ui.small_button(log_lbl).clicked() {
+                        let err_count = self.compile_errors.len();
+                        let log_lbl = if err_count > 0 {
+                            format!("Logs ({err_count})")
+                        } else if self.show_logs_drawer {
+                            "Hide Logs".to_string()
+                        } else {
+                            "Logs".to_string()
+                        };
+                        let log_col = if err_count > 0 { pal.red } else { pal.text };
+                        if pop_bar_button(ui, pal, &log_lbl, 12.0, self.show_logs_drawer, log_col).on_hover_text("Toggle compile logs").clicked() {
                             self.show_logs_drawer = !self.show_logs_drawer;
                         }
-                        if ui.small_button("+").on_hover_text("Zoom in").clicked() {
-                            self.pdf_zoom = (self.pdf_zoom + 0.2).min(3.0);
+                        if self.current_pdf_rel.is_some() {
+                            ui.separator();
+                            if pop_bar_button(ui, pal, "Download", 12.0, false, pal.text).on_hover_text("Download PDF").clicked() {
+                                self.download_current_pdf();
+                            }
                         }
-                        if ui.small_button(format!("{}%", (self.pdf_zoom * 100.0).round() as i32)).on_hover_text("Reset zoom to Fit").clicked() {
-                            self.pdf_zoom = 1.0;
-                        }
-                        if ui.small_button("-").on_hover_text("Zoom out").clicked() {
-                            self.pdf_zoom = (self.pdf_zoom - 0.2).max(0.4);
-                        }
+                        ui.separator();
+                        Frame::new()
+                            .fill(pal.glass_card_color())
+                            .stroke(Stroke::new(1.0, pal.line))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if ui.add(egui::Button::new(RichText::new("+").size(12.0)).frame(false)).on_hover_text("Zoom in").clicked() {
+                                    self.pdf_zoom = (self.pdf_zoom + 0.2).min(3.0);
+                                }
+                                if ui.add(egui::Button::new(RichText::new(format!("{}%", (self.pdf_zoom * 100.0).round() as i32)).size(11.5).color(pal.muted)).frame(false)).on_hover_text("Reset zoom to 100%").clicked() {
+                                    self.pdf_zoom = 1.0;
+                                }
+                                if ui.add(egui::Button::new(RichText::new("−").size(12.0)).frame(false)).on_hover_text("Zoom out").clicked() {
+                                    self.pdf_zoom = (self.pdf_zoom - 0.2).max(0.4);
+                                }
+                            });
                     });
                 }
             });
@@ -2762,17 +3155,27 @@ impl TexCraftApp {
             let logs_h = 170.0 * logs_t;
             let preview_h = (ui.available_height() - logs_h - 8.0).max(120.0);
 
+            let pdf_bg = if pal.is_dark { Color32::from_rgb(46, 49, 56) } else { Color32::from_rgb(214, 217, 222) };
             ui.allocate_ui(Vec2::new(ui.available_width(), preview_h), |ui| {
-                if let Some((_, tex)) = &self.preview_image {
+                Frame::new()
+                    .fill(pdf_bg)
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(0))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        if let Some((_, tex)) = &self.preview_image {
                     ScrollArea::both().show(ui, |ui| {
                         let avail_w = ui.available_width().max(100.0);
                         let sz = tex.size_vec2();
                         let scale = (avail_w / sz.x).min(1.0);
                         ui.image((tex.id(), sz * scale));
                     });
-                } else if self.pdf_rendering {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new("Rendering PDF...").color(pal.muted));
+                } else if self.pdf_rendering || (self.compiling && self.pdf_pages.is_empty()) {
+                    let top_pad = ((preview_h - 90.0) * 0.45).max(16.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(top_pad);
+                        let msg = if self.compiling { "Compiling LaTeX..." } else { "Rendering PDF..." };
+                        self.paint_logo_loader(ui, 44.0, msg, pal);
                     });
                 } else if !self.pdf_err.is_empty() {
                     ui.centered_and_justified(|ui| {
@@ -2783,43 +3186,73 @@ impl TexCraftApp {
                         ui.label(RichText::new("Click Recompile (Ctrl+Enter) to build your PDF.").color(pal.muted));
                     });
                 } else {
-                    ScrollArea::both().id_salt("pdf_scroll").show(ui, |ui| {
-                        if ui.rect_contains_pointer(ui.max_rect()) {
-                            let scroll_delta = ui.input(|i| if i.modifiers.ctrl || i.modifiers.command { i.smooth_scroll_delta.y } else { 0.0 });
-                            if scroll_delta != 0.0 {
-                                self.pdf_zoom = (self.pdf_zoom + scroll_delta * 0.002).clamp(0.4, 3.0);
-                            }
+                    let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                    if ui.rect_contains_pointer(ui.max_rect()) && ctrl_held {
+                        let scroll_delta = ui.input_mut(|i| {
+                            let dy = i.smooth_scroll_delta.y;
+                            i.smooth_scroll_delta.y = 0.0;
+                            dy
+                        });
+                        if scroll_delta != 0.0 {
+                            self.pdf_zoom = (self.pdf_zoom + scroll_delta * 0.002).clamp(0.4, 3.0);
                         }
-                        let avail_w = (ui.available_width() - 16.0).max(100.0);
+                    }
+                    let scroll_id = ui.make_persistent_id("pdf_scroll_area");
+                    let avail_w = (ui.available_width() - 4.0).max(100.0);
+                    let cur_disp_w = (avail_w * self.pdf_zoom).max(80.0);
+                    let prev_w_id = scroll_id.with("prev_disp_w");
+                    let prev_y_id = scroll_id.with("prev_scroll_y");
+                    let prev_disp_w = ui.data(|d| d.get_temp::<f32>(prev_w_id));
+                    let prev_scroll_y = ui.data(|d| d.get_temp::<f32>(prev_y_id)).unwrap_or(0.0);
+                    let mut sa = ScrollArea::both()
+                        .id_salt("pdf_scroll_area")
+                        .auto_shrink([false, false]);
+                    if let Some(old_w) = prev_disp_w {
+                        if (old_w - cur_disp_w).abs() > 0.5 && old_w > 0.0 {
+                            sa = sa.vertical_scroll_offset(prev_scroll_y * (cur_disp_w / old_w));
+                        }
+                    }
+                    ui.data_mut(|d| d.insert_temp(prev_w_id, cur_disp_w));
+
+                    sa.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let cur_scroll_y = (ui.clip_rect().top() - ui.cursor().top()).max(0.0);
+                        ui.data_mut(|d| d.insert_temp(prev_y_id, cur_scroll_y));
                         let pages_meta: Vec<(egui::TextureId, Vec2, f32, f32)> = self
                             .pdf_pages
                             .iter()
                             .map(|(t, pw, ph)| (t.id(), t.size_vec2(), *pw, *ph))
                             .collect();
+                        let viewport_w = ui.available_width();
                         for (idx, (tid, px_sz, pt_w, pt_h)) in pages_meta.into_iter().enumerate() {
-                            let disp_w = (avail_w * self.pdf_zoom).max(80.0);
+                            let disp_w = cur_disp_w;
                             let disp_h = disp_w * (px_sz.y / px_sz.x.max(1.0));
-                            let resp = ui.add(egui::Image::new((tid, Vec2::new(disp_w, disp_h))).sense(Sense::click()));
-                            if resp.clicked() {
-                                if let Some(pos) = resp.interact_pointer_pos() {
-                                    let rel_x = ((pos.x - resp.rect.left()) / disp_w).clamp(0.0, 1.0);
-                                    let rel_y = ((pos.y - resp.rect.top()) / disp_h).clamp(0.0, 1.0);
-                                    let pt_x = (rel_x * pt_w) as f64;
-                                    let pt_y = (rel_y * pt_h) as f64;
-                                    if let (Some(root), Some(pdf_rel)) = (&self.open_project_root, &self.current_pdf_rel) {
-                                        if let Ok(v) = synctex(root, pdf_rel, (idx + 1) as u32, pt_x, pt_y) {
-                                            if let (Some(file), Some(line)) = (v["file"].as_str(), v["line"].as_u64()) {
-                                                self.open_file(ctx, file);
-                                                self.jump_to_line = Some(line as usize);
+                            let side_pad = ((viewport_w - disp_w) * 0.5).max(2.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(side_pad);
+                                let resp = ui.add(egui::Image::new((tid, Vec2::new(disp_w, disp_h))).sense(Sense::click()));
+                                if resp.clicked() {
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        let rel_x = ((pos.x - resp.rect.left()) / disp_w).clamp(0.0, 1.0);
+                                        let rel_y = ((pos.y - resp.rect.top()) / disp_h).clamp(0.0, 1.0);
+                                        let pt_x = (rel_x * pt_w) as f64;
+                                        let pt_y = (rel_y * pt_h) as f64;
+                                        if let (Some(root), Some(pdf_rel)) = (&self.open_project_root, &self.current_pdf_rel) {
+                                            if let Ok(v) = synctex(root, pdf_rel, (idx + 1) as u32, pt_x, pt_y) {
+                                                if let (Some(file), Some(line)) = (v["file"].as_str(), v["line"].as_u64()) {
+                                                    self.open_file(ctx, file);
+                                                    self.jump_to_line = Some(line as usize);
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            ui.add_space(10.0);
+                            });
+                            ui.add_space(4.0);
                         }
                     });
                 }
+                    });
             });
 
             if logs_t > 0.02 {
@@ -2861,17 +3294,17 @@ impl TexCraftApp {
 
     fn ui_ai_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
         ui.horizontal(|ui| {
-            if ui.selectable_label(self.ai_tab == AiTab::Chat, "AI Chat").clicked() {
+            if ui.selectable_label(self.ai_tab == AiTab::Chat, "Chat").clicked() {
                 self.ai_tab = AiTab::Chat;
             }
-            if ui.selectable_label(self.ai_tab == AiTab::Edit, "Edit File").clicked() {
+            if ui.selectable_label(self.ai_tab == AiTab::Edit, "Edit").clicked() {
                 self.ai_tab = AiTab::Edit;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text("Close AI panel").clicked() {
                     self.show_ai_drawer = false;
                 }
-                if self.ai_tab == AiTab::Chat && ui.small_button("New chat").clicked() {
+                if self.ai_tab == AiTab::Chat && ui.small_button("New").on_hover_text("New chat").clicked() {
                     self.chat_messages.clear();
                 }
             });
@@ -3164,15 +3597,46 @@ impl TexCraftApp {
                                     ui.end_row();
                                 });
                                 ui.add_space(4.0);
-                                let login_btn = egui::Button::new(RichText::new(if self.google_login_busy { "Waiting for Google Login..." } else { "Sign in with Google OAuth" }).color(Color32::WHITE)).fill(pal.accent);
-                                if ui.add_enabled(!self.google_login_busy, login_btn).clicked() {
-                                    if self.oauth_client_id.trim().is_empty() {
-                                        self.profile_err = "Google OAuth requires a Desktop Client ID from Google Cloud Console (click 'Create ID' -> Desktop app -> paste ID & Secret above).".into();
-                                    } else {
-                                        let (cid, csec) = (self.oauth_client_id.clone(), self.oauth_client_secret.clone());
-                                        self.start_google_login(ctx, cid, csec);
+                                ui.horizontal(|ui| {
+                                    let login_btn = egui::Button::new(RichText::new(if self.google_login_busy { "Waiting for Google Login..." } else { "Sign in with Google OAuth" }).color(Color32::WHITE)).fill(pal.accent);
+                                    if ui.add_enabled(!self.google_login_busy, login_btn).clicked() {
+                                        if self.oauth_client_id.trim().is_empty() {
+                                            self.profile_err = "Paste your Google Cloud Desktop Client ID above, or click 'Import JSON'.".into();
+                                        } else {
+                                            let _ = save_profile(&json!({
+                                                "name": self.prof_name.trim(),
+                                                "affiliation": self.prof_affil.trim(),
+                                                "email": self.prof_email.trim(),
+                                                "theme": self.theme.id(),
+                                                "google_client_id": self.oauth_client_id.trim(),
+                                                "google_client_secret": self.oauth_client_secret.trim(),
+                                            }));
+                                            let (cid, csec) = (self.oauth_client_id.clone(), self.oauth_client_secret.clone());
+                                            self.start_google_login(ctx, cid, csec);
+                                        }
                                     }
-                                }
+                                    if ui.button("Import JSON...").on_hover_text("Load downloaded client_secret_*.json from Google Cloud Console").clicked() {
+                                        if let Some(p) = rfd::FileDialog::new().add_filter("OAuth JSON", &["json"]).pick_file() {
+                                            match fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| parse_google_client_json(&s)) {
+                                                Ok((cid, csec)) => {
+                                                    self.oauth_client_id = cid.clone();
+                                                    self.oauth_client_secret = csec.clone();
+                                                    let _ = save_profile(&json!({
+                                                        "name": self.prof_name.trim(),
+                                                        "affiliation": self.prof_affil.trim(),
+                                                        "email": self.prof_email.trim(),
+                                                        "theme": self.theme.id(),
+                                                        "google_client_id": cid,
+                                                        "google_client_secret": csec,
+                                                    }));
+                                                    self.profile_err.clear();
+                                                    self.start_google_login(ctx, cid, csec);
+                                                }
+                                                Err(e) => self.profile_err = e,
+                                            }
+                                        }
+                                    }
+                                });
                             });
                     }
 
@@ -3253,6 +3717,79 @@ impl TexCraftApp {
             }
         }
 
+        // Templates Dialog (Built-in + Import from Internet URL)
+        if self.show_templates_dlg {
+            let mut open = true;
+            let mut use_tpl: Option<String> = None;
+            let mut del_tpl: Option<String> = None;
+            egui::Window::new("LaTeX Templates")
+                .open(&mut open)
+                .default_size([480.0, 360.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new("Import Template from Internet (.tex or .zip URL)").strong().color(pal.text));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(TextEdit::singleline(&mut self.tpl_import_name).hint_text("Name (e.g. IEEE Paper)").desired_width(140.0));
+                        ui.add(TextEdit::singleline(&mut self.tpl_import_url).hint_text("https://... (.tex or .zip)").desired_width(220.0));
+                        let imp_btn = egui::Button::new(if self.tpl_busy { "Importing..." } else { "Import" });
+                        if ui.add_enabled(!self.tpl_busy && !self.tpl_import_url.trim().is_empty(), imp_btn).clicked() {
+                            self.tpl_busy = true;
+                            self.tpl_err.clear();
+                            let name = self.tpl_import_name.clone();
+                            let url = self.tpl_import_url.clone();
+                            let tx = self.bg_tx.clone();
+                            let ctx_c = ctx.clone();
+                            thread::spawn(move || {
+                                let res = import_template_from_url(&name, &url);
+                                let _ = tx.send(BgResult::TemplateImported(res));
+                                ctx_c.request_repaint();
+                            });
+                        }
+                    });
+                    if !self.tpl_err.is_empty() {
+                        ui.label(RichText::new(&self.tpl_err).color(pal.red).size(12.0));
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Available Templates").strong().color(pal.text));
+                    ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                        for (name, builtin) in &self.templates_cache {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(name).size(13.5).color(pal.text));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !builtin && ui.small_button(RichText::new("Delete").color(pal.red)).clicked() {
+                                        del_tpl = Some(name.clone());
+                                    }
+                                    let btn = egui::Button::new(RichText::new("Use Template").color(Color32::WHITE)).fill(pal.accent);
+                                    if ui.add(btn).clicked() {
+                                        use_tpl = Some(name.clone());
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+            if !open {
+                self.show_templates_dlg = false;
+            }
+            if let Some(t) = del_tpl {
+                let _ = delete_template(&t);
+                self.templates_cache = list_templates();
+            }
+            if let Some(t) = use_tpl {
+                match new_project("", &t) {
+                    Ok(n) => {
+                        log_event(&n, "New project", true, &format!("Template: {t}"));
+                        self.projects = list_projects();
+                        self.show_templates_dlg = false;
+                        self.open_project_by_name(ctx, &n);
+                    }
+                    Err(e) => self.tpl_err = e,
+                }
+            }
+        }
+
         // New Project Dialog
         if self.show_new_proj_dlg {
             let mut open = true;
@@ -3267,7 +3804,6 @@ impl TexCraftApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut self.new_proj_template, "blank".to_string(), "Blank Paper");
-                        ui.radio_value(&mut self.new_proj_template, "resume".to_string(), "Resume / CV");
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -3445,6 +3981,123 @@ impl TexCraftApp {
                 });
             if !open {
                 self.show_logs_dlg = false;
+            }
+        }
+
+        // Edit History Dialog
+        if self.show_edit_history {
+            let mut open = true;
+            let mut jump_req: Option<(String, usize)> = None;
+            egui::Window::new("Edit History")
+                .open(&mut open)
+                .default_size([740.0, 440.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Filter:").size(12.0).color(pal.muted));
+                        if ui.selectable_label(!self.edit_history_current_only, "All files").clicked() {
+                            self.edit_history_current_only = false;
+                            self.edit_history_idx = 0;
+                        }
+                        if !self.current_file.is_empty()
+                            && ui.selectable_label(self.edit_history_current_only, format!("Current ({})", self.current_file)).clicked()
+                        {
+                            self.edit_history_current_only = true;
+                            self.edit_history_idx = 0;
+                        }
+                    });
+                    ui.separator();
+
+                    let filtered: Vec<&EditHistoryEntry> = self
+                        .edit_history
+                        .iter()
+                        .filter(|e| !self.edit_history_current_only || e.file == self.current_file)
+                        .collect();
+
+                    if filtered.is_empty() {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new("No edits recorded yet.").size(13.0).color(pal.muted));
+                            ui.label(RichText::new("Changes are recorded automatically whenever a file is saved.").size(11.5).color(pal.muted));
+                        });
+                    } else {
+                        if self.edit_history_idx >= filtered.len() {
+                            self.edit_history_idx = 0;
+                        }
+                        ui.columns(2, |cols| {
+                            cols[0].set_min_width(240.0);
+                            ScrollArea::vertical().id_salt("edit_hist_list").max_height(360.0).show(&mut cols[0], |ui| {
+                                for (i, e) in filtered.iter().enumerate() {
+                                    let selected = i == self.edit_history_idx;
+                                    let fill = if selected { pal.surface_hover } else { Color32::TRANSPARENT };
+                                    let resp = Frame::new()
+                                        .fill(fill)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(&e.file).strong().size(12.5).color(pal.text));
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.label(RichText::new(format_rel_time(e.time)).size(11.0).color(pal.muted));
+                                                });
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(format!("Line {}", e.line)).size(11.5).color(pal.accent));
+                                                if e.added > 0 {
+                                                    ui.label(RichText::new(format!("+{}", e.added)).size(11.0).color(pal.green));
+                                                }
+                                                if e.removed > 0 {
+                                                    ui.label(RichText::new(format!("-{}", e.removed)).size(11.0).color(pal.red));
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .interact(Sense::click());
+                                    if resp.clicked() {
+                                        self.edit_history_idx = i;
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                            });
+
+                            let sel = filtered[self.edit_history_idx];
+                            cols[1].horizontal(|ui| {
+                                ui.label(RichText::new(format!("{}  ·  Line {}  ·  {}", sel.file, sel.line, format_rel_time(sel.time))).strong().size(12.5).color(pal.text));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("Go to Line").clicked() {
+                                        jump_req = Some((sel.file.clone(), sel.line));
+                                    }
+                                });
+                            });
+                            cols[1].separator();
+                            ScrollArea::both().id_salt("edit_hist_diff").max_height(330.0).show(&mut cols[1], |ui| {
+                                for line in &sel.diff {
+                                    let (bg, col) = if line.starts_with('-') {
+                                        (pal.diff_del_bg, pal.red)
+                                    } else if line.starts_with('+') {
+                                        (pal.diff_add_bg, pal.green)
+                                    } else {
+                                        (Color32::TRANSPARENT, pal.muted)
+                                    };
+                                    Frame::new().fill(bg).show(ui, |ui| {
+                                        ui.label(RichText::new(line).font(FontId::monospace(12.0)).color(col));
+                                    });
+                                }
+                            });
+                        });
+                    }
+                });
+            if let Some((file, line)) = jump_req {
+                if self.current_file != file {
+                    self.open_file(ctx, &file);
+                }
+                self.jump_to_line = Some(line);
+                if self.view_mode == ViewMode::Pdf {
+                    self.view_mode = ViewMode::Split;
+                }
+            }
+            if !open {
+                self.show_edit_history = false;
             }
         }
 
@@ -3686,17 +4339,91 @@ impl TexCraftApp {
         // Google Drive Live Sync & Share Dialog
         if self.show_share_dlg {
             let mut open = true;
-            egui::Window::new("Google Drive Live Sync & Share")
+            egui::Window::new("Cloud Live Sync & Share")
                 .open(&mut open)
-                .default_size([460.0, 320.0])
+                .default_size([480.0, 360.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
+                    // Folder sync (OneDrive / Google Drive Desktop / Shared Folder) — works immediately without OAuth
+                    Frame::new()
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0, pal.line))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Instant Folder Sync (OneDrive / Google Drive Desktop / Shared)").strong().color(pal.text));
+                            let cur_local = self.open_project_root.as_ref()
+                                .map(|r| load_drive_meta(r)["local_sync_dir"].as_str().unwrap_or("").to_string())
+                                .unwrap_or_default();
+                            if !cur_local.is_empty() {
+                                ui.label(RichText::new(format!("Linked: {cur_local}")).size(12.0).color(pal.green));
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Auto-Detect Google Drive").on_hover_text("Find Google Drive for Desktop automatically").clicked() {
+                                    if let (Some(root), Some(proj)) = (&self.open_project_root, &self.open_project) {
+                                        if let Some(drive_root) = detect_google_drive_root() {
+                                            let dest = drive_root.join("inkTeX Projects").join(proj);
+                                            if fs::create_dir_all(&dest).is_ok() {
+                                                let mut meta = load_drive_meta(root);
+                                                meta["local_sync_dir"] = json!(dest.to_string_lossy().to_string());
+                                                let _ = fs::write(root.join(".gdrive.json"), meta.to_string());
+                                                self.drive_msg = format!("Linked to {}", dest.display());
+                                                self.trigger_drive_sync(ctx);
+                                            }
+                                        } else {
+                                            self.drive_msg = "Google Drive Desktop folder not found (checked G:\\My Drive, H:\\My Drive, %USERPROFILE%\\Google Drive).".into();
+                                        }
+                                    }
+                                }
+                                if ui.button("Pick Sync Folder...").clicked() {
+                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                        if let Some(root) = &self.open_project_root {
+                                            let mut meta = load_drive_meta(root);
+                                            meta["local_sync_dir"] = json!(dir.to_string_lossy().to_string());
+                                            let _ = fs::write(root.join(".gdrive.json"), meta.to_string());
+                                            self.trigger_drive_sync(ctx);
+                                        }
+                                    }
+                                }
+                                if !cur_local.is_empty() && ui.button("Unlink").clicked() {
+                                    if let Some(root) = &self.open_project_root {
+                                        let mut meta = load_drive_meta(root);
+                                        if let Some(obj) = meta.as_object_mut() {
+                                            obj.remove("local_sync_dir");
+                                        }
+                                        let _ = fs::write(root.join(".gdrive.json"), meta.to_string());
+                                    }
+                                }
+                                if !cur_local.is_empty() {
+                                    ui.checkbox(&mut self.live_sync, "Live Auto-Sync (12s)");
+                                }
+                            });
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Google Drive Cloud API (OAuth)").strong().color(pal.text));
                     if self.google_signed_in_email.is_none() {
-                        ui.label(RichText::new("Sign in with your Google Account in Settings & Key to enable Google Drive Sync & Sharing.").color(pal.amber));
-                        if ui.button("Open Settings & Login").clicked() {
-                            self.show_share_dlg = false;
-                            self.show_profile_dlg = true;
-                        }
+                        ui.label(RichText::new("Sign in with Google OAuth to sync & share directly via Google Drive API.").color(pal.amber));
+                        ui.horizontal(|ui| {
+                            if ui.button("Import client_secret.json & Sign In...").on_hover_text("Select a Google Cloud OAuth Desktop JSON file").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                                    if let Ok(raw) = fs::read_to_string(&path) {
+                                        match parse_google_client_json(&raw) {
+                                            Ok((cid, csec)) => {
+                                                self.oauth_client_id = cid.clone();
+                                                self.oauth_client_secret = csec.clone();
+                                                self.start_google_login(ctx, cid, csec);
+                                            }
+                                            Err(e) => self.drive_msg = e,
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.button("Open Settings & Google Login").clicked() {
+                                self.show_share_dlg = false;
+                                self.show_profile_dlg = true;
+                            }
+                        });
                     } else {
                         ui.horizontal(|ui| {
                             let sync_btn = egui::Button::new(RichText::new(if self.drive_syncing { "Syncing..." } else { "Sync Now" }).color(Color32::WHITE)).fill(pal.accent);
@@ -4069,6 +4796,20 @@ fn window_edges(ctx: &egui::Context, pal: ThemePalette) {
     }
 }
 
+fn detect_google_drive_root() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = ["G:\\My Drive", "H:\\My Drive", "E:\\My Drive", "D:\\My Drive"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let h = PathBuf::from(home);
+        candidates.push(h.join("Google Drive").join("My Drive"));
+        candidates.push(h.join("Google Drive"));
+        candidates.push(h.join("My Drive"));
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
 /// Like `ui.put`, but left-aligned and vertically centred (ui.put centres horizontally).
 fn put_left(ui: &mut Ui, rect: egui::Rect, w: impl egui::Widget) -> egui::Response {
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| ui.add(w)).inner
@@ -4096,6 +4837,43 @@ fn paint_file_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32, la
             color,
         );
     }
+}
+
+fn pop_bar_button(ui: &mut Ui, pal: ThemePalette, label: &str, size_px: f32, active: bool, text_color: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(size_px), text_color);
+    let size = galley.size() + Vec2::new(14.0, 6.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = resp.hovered();
+    let pop = ui.ctx().animate_bool_responsive(resp.id.with("pop_btn"), hovered);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let lift = -1.5 * pop;
+        if active && pop <= 0.01 {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), pal.surface_hover);
+        }
+        if pop > 0.01 {
+            let shadow = rect.translate(Vec2::new(0.0, 1.5));
+            ui.painter().rect_filled(shadow, CornerRadius::same(6), Color32::from_black_alpha((32.0 * pop) as u8));
+            let pill = rect.translate(Vec2::new(0.0, lift));
+            ui.painter().rect(
+                pill,
+                CornerRadius::same(6),
+                pal.surface_hover,
+                Stroke::new(1.0, pal.accent.gamma_multiply(0.5 * pop)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_pos = rect.translate(Vec2::new(0.0, lift)).center() - galley.size() * 0.5;
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+    resp
+}
+
+fn top_menu_button(ui: &mut Ui, pal: ThemePalette, label: &str, add_contents: impl FnOnce(&mut Ui)) {
+    let resp = pop_bar_button(ui, pal, label, 13.0, false, pal.text);
+    egui::Popup::menu(&resp).show(add_contents);
 }
 
 fn paint_chevron(ui: &Ui, rect: egui::Rect, expanded: bool, color: Color32) {

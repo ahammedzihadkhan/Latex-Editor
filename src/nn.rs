@@ -24,7 +24,8 @@ pub const LAYERS: [(&str, &str); 4] = [
     ("RightBandedBox.sty", include_str!("../vendor/plotneuralnet/RightBandedBox.sty")),
 ];
 
-pub const EXAMPLE: &str = "# One layer per line: kind name key=value ...  (# starts a comment)
+#[cfg(test)]
+const EXAMPLE: &str = "# One layer per line: kind name key=value ...  (# starts a comment)
 conv     conv1  s=512 n=64 w=2 h=64 d=64 caption=Conv1
 pool     pool1
 conv     conv2  s=128 n=64 w=2 h=32 d=32 caption=Conv2

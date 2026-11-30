@@ -246,7 +246,7 @@ impl ThemeKind {
 
         // Minimal: borderless controls at rest, a soft fill on hover, accent only when pressed.
         let r = CornerRadius::same(6);
-        let quiet = Stroke::new(1.0, p.line.gamma_multiply(0.7));
+        let box_stroke = Stroke::new(1.0, p.muted.gamma_multiply(0.55));
         v.widgets.noninteractive.bg_fill = p.panel;
         v.widgets.noninteractive.weak_bg_fill = p.panel;
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line.gamma_multiply(0.6));
@@ -255,28 +255,29 @@ impl ThemeKind {
 
         v.widgets.inactive.bg_fill = p.surface;
         v.widgets.inactive.weak_bg_fill = p.glass_card_color();
-        v.widgets.inactive.bg_stroke = quiet;
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.inactive.bg_stroke = box_stroke;
+        v.widgets.inactive.fg_stroke = Stroke::new(1.5, p.text);
         v.widgets.inactive.corner_radius = r;
         v.widgets.inactive.expansion = 0.0;
 
         v.widgets.hovered.bg_fill = p.surface_hover;
         v.widgets.hovered.weak_bg_fill = p.surface_hover;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.line);
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent.gamma_multiply(0.55));
+        v.widgets.hovered.fg_stroke = Stroke::new(1.5, p.text);
         v.widgets.hovered.corner_radius = r;
         v.widgets.hovered.expansion = 0.0;
 
         v.widgets.active.bg_fill = p.accent;
         v.widgets.active.weak_bg_fill = p.accent.gamma_multiply(0.85);
         v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
-        v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        v.widgets.active.fg_stroke = Stroke::new(1.5, p.text);
         v.widgets.active.corner_radius = r;
         v.widgets.active.expansion = 0.0;
 
         v.widgets.open.weak_bg_fill = p.surface_hover;
         v.widgets.open.bg_stroke = Stroke::new(1.0, p.line);
         v.widgets.open.corner_radius = r;
+        v.widgets.open.expansion = 0.0;
 
         ctx.set_visuals(v);
 
@@ -286,6 +287,14 @@ impl ThemeKind {
         style.spacing.menu_margin = Margin::same(6);
         style.spacing.window_margin = Margin::same(16);
         style.spacing.interact_size.y = 26.0;
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.bar_width = 5.0;
+        style.spacing.scroll.floating_width = 5.0;
+        style.spacing.scroll.bar_inner_margin = 1.0;
+        style.spacing.scroll.bar_outer_margin = 0.0;
+        style.spacing.scroll.dormant_handle_opacity = 0.55;
+        style.spacing.scroll.dormant_background_opacity = 0.16;
+        style.spacing.scroll.active_handle_opacity = 0.9;
         style.animation_time = 0.18;
         ctx.set_global_style(style);
     }
@@ -304,9 +313,9 @@ impl ThemePalette {
 
     pub fn glass_border_color(self) -> Color32 {
         if self.is_dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 30)
+            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 200)
+            self.line
         }
     }
 

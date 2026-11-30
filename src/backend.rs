@@ -12,9 +12,18 @@ pub const ICON: &[u8] = include_bytes!("../app.ico");
 pub const LOGO: &[u8] = include_bytes!("../logo.png");
 pub const TEMPLATE: &str = "\\documentclass{article}\n\\title{Untitled}\n\\author{}\n\\begin{document}\n\\maketitle\n\n\
 \\section{Introduction}\nStart writing here.\n\n\\end{document}\n";
-/// From https://github.com/sb2nov/resume (MIT, templates/LICENSE-resume).
-pub const RESUME: &str = include_str!("../templates/resume.tex");
 pub const HISTORY_KEEP: usize = 10;
+pub const EDIT_HISTORY_KEEP: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditHistoryEntry {
+    pub file: String,
+    pub time: u64,
+    pub line: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub diff: Vec<String>,
+}
 const SYSTEM: &str = "You are an expert LaTeX editor helping fix an academic paper. You receive the full \
 source of one .tex file, the latest compile log errors, and an instruction. Apply the instruction (fix \
 compile errors, grammar, clarity, etc.) while preserving the author's meaning, citations, labels and \
@@ -158,6 +167,110 @@ fn save_history(root: &Path, pdf: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Load per-project edit history from `<project>/.history/edits.json`, newest first.
+pub fn load_edit_history(root: &Path) -> Vec<EditHistoryEntry> {
+    let Ok(raw) = fs::read_to_string(root.join(".history/edits.json")) else { return vec![] };
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else { return vec![] };
+    arr.into_iter()
+        .filter_map(|v| {
+            let file = v["file"].as_str()?.to_string();
+            let time = v["time"].as_u64()?;
+            let line = v["line"].as_u64().unwrap_or(1).max(1) as usize;
+            let added = v["added"].as_u64().unwrap_or(0) as usize;
+            let removed = v["removed"].as_u64().unwrap_or(0) as usize;
+            let diff = v["diff"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            Some(EditHistoryEntry { file, time, line, added, removed, diff })
+        })
+        .collect()
+}
+
+fn compute_edit_hunk(old_text: &str, new_text: &str) -> (usize, usize, usize, Vec<String>) {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while prefix + suffix < min_len
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_end = old_lines.len() - suffix;
+    let new_end = new_lines.len() - suffix;
+    let removed = old_end - prefix;
+    let added = new_end - prefix;
+    let first_line = (prefix + 1).max(1);
+
+    let mut diff = Vec::new();
+    let ctx_before = prefix.saturating_sub(2);
+    for i in ctx_before..prefix {
+        diff.push(format!("  {:>4} | {}", i + 1, old_lines[i]));
+    }
+    for (idx, l) in old_lines[prefix..old_end].iter().take(20).enumerate() {
+        diff.push(format!("- {:>4} | {}", prefix + idx + 1, l));
+    }
+    if removed > 20 {
+        diff.push(format!("-  ... ({} more removed lines)", removed - 20));
+    }
+    for (idx, l) in new_lines[prefix..new_end].iter().take(20).enumerate() {
+        diff.push(format!("+ {:>4} | {}", prefix + idx + 1, l));
+    }
+    if added > 20 {
+        diff.push(format!("+  ... ({} more added lines)", added - 20));
+    }
+    let ctx_after_end = (new_end + 2).min(new_lines.len());
+    for i in new_end..ctx_after_end {
+        diff.push(format!("  {:>4} | {}", i + 1, new_lines[i]));
+    }
+    (first_line, added, removed, diff)
+}
+
+/// Record a file change into `<project>/.history/edits.json` when content actually changed.
+pub fn record_edit_history(root: &Path, file: &str, old_text: &str, new_text: &str) -> Option<EditHistoryEntry> {
+    if old_text == new_text || file.is_empty() {
+        return None;
+    }
+    let (line, added, removed, diff) = compute_edit_hunk(old_text, new_text);
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let entry = EditHistoryEntry {
+        file: file.to_string(),
+        time,
+        line,
+        added,
+        removed,
+        diff,
+    };
+    let mut entries = load_edit_history(root);
+    entries.insert(0, entry.clone());
+    entries.truncate(EDIT_HISTORY_KEEP);
+
+    let dir = root.join(".history");
+    if fs::create_dir_all(&dir).is_ok() {
+        let json_arr: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "file": e.file,
+                    "time": e.time,
+                    "line": e.line,
+                    "added": e.added,
+                    "removed": e.removed,
+                    "diff": e.diff,
+                })
+            })
+            .collect();
+        let _ = fs::write(dir.join("edits.json"), Value::Array(json_arr).to_string());
+    }
+    Some(entry)
+}
+
 /// A Windows-safe folder name from what the user typed or the zip's file name.
 fn clean_name(s: &str) -> String {
     let n: String = s.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).take(80).collect();
@@ -174,24 +287,104 @@ fn free_name(base: &str) -> Result<String, String> {
         .find(|n| !workspace().join(n).exists()).ok_or_else(|| "name taken".into())
 }
 
+pub fn templates_dir() -> PathBuf {
+    app_dir().join("templates")
+}
+
+pub fn list_templates() -> Vec<(String, bool)> {
+    let mut out = vec![("Blank Paper".into(), true)];
+    if let Ok(entries) = fs::read_dir(templates_dir()) {
+        let mut custom: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                (!n.starts_with('.')).then_some(n)
+            })
+            .collect();
+        custom.sort();
+        for c in custom {
+            out.push((c, false));
+        }
+    }
+    out
+}
+
+pub fn import_template_from_url(name: &str, url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Enter a valid http:// or https:// template URL.".into());
+    }
+    let clean = clean_name(if name.trim().is_empty() {
+        url.rsplit('/').next().unwrap_or("Template").split('?').next().unwrap_or("Template")
+    } else {
+        name
+    });
+    if clean.is_empty() {
+        return Err("Invalid template name.".into());
+    }
+    let resp = ureq::get(url).call().map_err(|e| format!("Download failed: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.into_reader().take(50 << 20).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err("Downloaded template is empty.".into());
+    }
+    let dest = templates_dir().join(&clean);
+    let _ = fs::remove_dir_all(&dest);
+    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+
+    if bytes.starts_with(b"PK") || url.to_lowercase().contains(".zip") {
+        let tmp = app_dir().join(format!(".tpl-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let unpacked = unpack(&tmp.join("tpl.zip"), &tmp.join("out"), &bytes)?;
+        let _ = fs::remove_dir_all(&dest);
+        copy_dir_all(&unpacked, &dest)?;
+        let _ = fs::remove_dir_all(&tmp);
+    } else {
+        fs::write(dest.join("main.tex"), &bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(clean)
+}
+
+pub fn delete_template(name: &str) -> Result<(), String> {
+    let p = templates_dir().join(clean_name(name));
+    if p.is_dir() {
+        fs::remove_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_all(&p, &target)?;
+        } else {
+            fs::copy(&p, &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn new_project(name: &str, template: &str) -> Result<String, String> {
+    let custom_dir = templates_dir().join(template);
+    if !template.is_empty() && template != "blank" && template != "Blank Paper" && custom_dir.is_dir() {
+        let name = free_name(if name.trim().is_empty() { template } else { name })?;
+        let dir = workspace().join(&name);
+        copy_dir_all(&custom_dir, &dir)?;
+        return Ok(name);
+    }
     let name = free_name(name)?;
     let dir = workspace().join(&name);
     let p = profile();
     let field = |k: &str| p[k].as_str().unwrap_or("").to_string();
-    let text = if template == "resume" {
-        let (n, e) = (field("name"), field("email"));
-        let (n, e) = (if n.is_empty() { "Your Name".into() } else { n }, if e.is_empty() { "you@example.com".into() } else { e });
-        // hyperref takes the URL nearly verbatim; only % and # need escaping there
-        RESUME.replace("{{NAME}}", &tex_escape(&n)).replace("{{EMAIL}}", &tex_escape(&e))
-            .replace("{{EMAIL_URL}}", &e.replace('%', "\\%").replace('#', "\\#"))
-    } else {
-        let mut author = tex_escape(&field("name"));
-        if !field("affiliation").is_empty() {
-            author += &format!(" \\\\ {}", tex_escape(&field("affiliation")));
-        }
-        TEMPLATE.replace("\\author{}", &format!("\\author{{{author}}}"))
-    };
+    let mut author = tex_escape(&field("name"));
+    if !field("affiliation").is_empty() {
+        author += &format!(" \\\\ {}", tex_escape(&field("affiliation")));
+    }
+    let text = TEMPLATE.replace("\\author{}", &format!("\\author{{{author}}}"));
     fs::create_dir(&dir).map_err(|e| e.to_string())?;
     fs::write(dir.join("main.tex"), text).map_err(|e| e.to_string())?;
     Ok(name)
@@ -321,6 +514,12 @@ pub fn save_profile(b: &Value) -> Result<Value, String> {
     if let Some(t) = b["theme"].as_str().filter(|s| !s.is_empty()) {
         map.insert("theme".into(), json!(t));
     }
+    if let Some(cid) = b["google_client_id"].as_str() {
+        map.insert("google_client_id".into(), json!(cid.trim()));
+    }
+    if let Some(csec) = b["google_client_secret"].as_str() {
+        map.insert("google_client_secret".into(), json!(csec.trim()));
+    }
     if let Some(gk) = b["gemini_api_key"].as_str() {
         let gk = gk.trim();
         if !gk.is_empty() {
@@ -358,15 +557,15 @@ pub fn sign_out_google() {
     let _ = fs::remove_file(oauth_path());
 }
 
-pub fn get_gemini_auth() -> Result<GeminiAuth, String> {
+pub fn get_google_oauth_token() -> Result<String, String> {
     if let Ok(txt) = fs::read_to_string(oauth_path()) {
         if let Ok(mut v) = serde_json::from_str::<Value>(&txt) {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             let exp = v["expires_at"].as_u64().unwrap_or(0);
             if let Some(tok) = v["access_token"].as_str().filter(|t| !t.is_empty() && now + 60 < exp) {
-                return Ok(GeminiAuth::Bearer(tok.to_string()));
+                return Ok(tok.to_string());
             }
-            if let (Some(rt), Some(cid)) = (v["refresh_token"].as_str(), v["client_id"].as_str()) {
+            if let (Some(rt), Some(cid)) = (v["refresh_token"].as_str().filter(|s| !s.is_empty()), v["client_id"].as_str()) {
                 let csec = v["client_secret"].as_str().unwrap_or("");
                 let mut params = vec![
                     ("client_id", cid),
@@ -383,14 +582,36 @@ pub fn get_gemini_auth() -> Result<GeminiAuth, String> {
                             v["access_token"] = json!(new_tok);
                             v["expires_at"] = json!(now + expires_in);
                             let _ = fs::write(oauth_path(), v.to_string());
-                            return Ok(GeminiAuth::Bearer(new_tok.to_string()));
+                            return Ok(new_tok.to_string());
                         }
                     }
                 }
             }
         }
     }
-    get_gemini_key().map(GeminiAuth::ApiKey)
+    Err("Not signed in with Google OAuth yet.".into())
+}
+
+pub fn get_gemini_auth() -> Result<GeminiAuth, String> {
+    if let Ok(key) = get_gemini_key() {
+        return Ok(GeminiAuth::ApiKey(key));
+    }
+    get_google_oauth_token().map(GeminiAuth::Bearer)
+}
+
+pub fn parse_google_client_json(raw: &str) -> Result<(String, String), String> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid JSON file: {e}"))?;
+    let node = if v["installed"].is_object() {
+        &v["installed"]
+    } else if v["web"].is_object() {
+        &v["web"]
+    } else {
+        &v
+    };
+    let cid = node["client_id"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing 'client_id' in Google OAuth JSON.".to_string())?;
+    let csec = node["client_secret"].as_str().map(str::trim).unwrap_or("");
+    Ok((cid.to_string(), csec.to_string()))
 }
 
 pub fn start_google_oauth_login(client_id: &str, client_secret: &str) -> Result<String, String> {
@@ -413,7 +634,7 @@ pub fn start_google_oauth_login(client_id: &str, client_secret: &str) -> Result<
     let enc = |s: &str| -> String {
         s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
     };
-    let scope = "https://www.googleapis.com/auth/generative-language.retriever https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
+    let scope = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
     let auth_url = format!(
         "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=plain&state={}",
         enc(cid),
@@ -478,11 +699,14 @@ pub fn start_google_oauth_login(client_id: &str, client_secret: &str) -> Result<
     if !csec.is_empty() {
         params.push(("client_secret", csec));
     }
-    let tok_resp = ureq::post("https://oauth2.googleapis.com/token")
-        .send_form(&params)
-        .map_err(|e| format!("Token exchange failed: {e}"))?
-        .into_json::<Value>()
-        .map_err(|e| format!("Invalid token response: {e}"))?;
+    let tok_resp = match ureq::post("https://oauth2.googleapis.com/token").send_form(&params) {
+        Ok(r) => r.into_json::<Value>().map_err(|e| format!("Invalid token response: {e}"))?,
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            return Err(format!("Google token error (HTTP {code}): {body}"));
+        }
+        Err(e) => return Err(format!("Token exchange failed: {e}")),
+    };
 
     let access_token = tok_resp["access_token"].as_str().ok_or("Missing access_token in response")?.to_string();
     let refresh_token = tok_resp["refresh_token"].as_str().unwrap_or("").to_string();
@@ -847,7 +1071,14 @@ pub fn compile_tex(root: &Path, name: &str) -> Result<Value, String> {
         Err(e) => return Ok(json!({"ok": false, "log": e, "errors": []})),
     };
     // shortcut: no compile timeout (nonstopmode never waits for input); add one if a compiler ever hangs.
-    let out = Command::new(exe).args(args).current_dir(path.parent().unwrap()).output().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args).current_dir(path.parent().unwrap());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
     let console = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     let log = fs::read(path.with_extension("log")).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_else(|_| console.clone());
     let pdf = Path::new(name).with_extension("pdf");
@@ -1319,6 +1550,23 @@ mod tests {
         assert_eq!(h.len(), HISTORY_KEEP);
         assert_eq!(fs::read_to_string(root.join(".history").join(&h[0].0)).unwrap(), "new"); // newest first
         assert!(!root.join(".history/3-main.pdf").exists()); // oldest pruned
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn edit_history_records_and_caps() {
+        let root = env::temp_dir().join(format!("latex-ai-editor-edits-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(record_edit_history(&root, "main.tex", "a\nb", "a\nb").is_none());
+        let e = record_edit_history(&root, "main.tex", "line1\nline2\nline3", "line1\nchanged\nline3").unwrap();
+        assert_eq!(e.file, "main.tex");
+        assert_eq!(e.line, 2);
+        assert_eq!(e.added, 1);
+        assert_eq!(e.removed, 1);
+        let loaded = load_edit_history(&root);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0], e);
         fs::remove_dir_all(&root).unwrap();
     }
 

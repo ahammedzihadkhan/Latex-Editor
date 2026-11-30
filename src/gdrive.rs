@@ -1,4 +1,4 @@
-use crate::backend::{get_gemini_auth, safe_path, walk, GeminiAuth};
+use crate::backend::{get_google_oauth_token, safe_path, walk};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -13,9 +13,64 @@ pub struct DriveSyncReport {
 }
 
 fn require_bearer() -> Result<String, String> {
-    match get_gemini_auth()? {
-        GeminiAuth::Bearer(tok) => Ok(tok),
-        GeminiAuth::ApiKey(_) => Err("Please click 'Sign in with Google' in Settings & Key to use Google Drive Sync & Sharing.".into()),
+    get_google_oauth_token().map_err(|_| {
+        "Sign in with Google OAuth (in Settings & Key → Option 2) to use Google Drive Sync.".into()
+    })
+}
+
+/// Two-way sync between the local project and a synced folder (OneDrive / Google Drive Desktop / Network share).
+pub fn sync_project_with_local_folder(root: &Path, remote_dir: &Path) -> Result<(usize, usize), String> {
+    if !remote_dir.is_dir() {
+        fs::create_dir_all(remote_dir).map_err(|e| format!("Cannot access sync folder: {e}"))?;
+    }
+    let mut local_files = Vec::new();
+    walk(root, root, &mut local_files);
+    let mut remote_files = Vec::new();
+    walk(remote_dir, remote_dir, &mut remote_files);
+
+    let mtime = |p: &Path| -> u64 {
+        fs::metadata(p).and_then(|m| m.modified()).ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()).unwrap_or(0)
+    };
+
+    let mut uploaded = 0usize;
+    let mut downloaded = 0usize;
+
+    for rel in &local_files {
+        let Ok(src) = safe_path(root, rel) else { continue };
+        let Ok(dst) = safe_path(remote_dir, rel) else { continue };
+        if !dst.is_file() || mtime(&src) > mtime(&dst) {
+            if let Some(p) = dst.parent() { let _ = fs::create_dir_all(p); }
+            if fs::copy(&src, &dst).is_ok() {
+                uploaded += 1;
+            }
+        }
+    }
+    for rel in &remote_files {
+        let Ok(src) = safe_path(remote_dir, rel) else { continue };
+        let Ok(dst) = safe_path(root, rel) else { continue };
+        if !dst.is_file() || mtime(&src) > mtime(&dst) {
+            if let Some(p) = dst.parent() { let _ = fs::create_dir_all(p); }
+            if fs::copy(&src, &dst).is_ok() {
+                downloaded += 1;
+            }
+        }
+    }
+    Ok((uploaded, downloaded))
+}
+
+fn drive_err(prefix: &str, err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+                .unwrap_or(body);
+            format!("{prefix} (HTTP {code}): {msg}")
+        }
+        other => format!("{prefix}: {other}"),
     }
 }
 
@@ -23,7 +78,7 @@ fn drive_get(tok: &str, url: &str) -> Result<Value, String> {
     ureq::get(url)
         .set("Authorization", &format!("Bearer {tok}"))
         .call()
-        .map_err(|e| format!("Google Drive error: {e}"))?
+        .map_err(|e| drive_err("Google Drive error", e))?
         .into_json::<Value>()
         .map_err(|e| format!("Invalid Drive JSON: {e}"))
 }
@@ -51,7 +106,7 @@ fn find_or_create_folder(tok: &str, name: &str, parent_id: Option<&str>) -> Resu
     let created = ureq::post("https://www.googleapis.com/drive/v3/files?fields=id")
         .set("Authorization", &format!("Bearer {tok}"))
         .send_json(meta)
-        .map_err(|e| format!("Failed to create Drive folder: {e}"))?
+        .map_err(|e| drive_err("Failed to create Drive folder", e))?
         .into_json::<Value>()
         .map_err(|e| format!("Invalid folder response: {e}"))?;
     created["id"]
@@ -60,7 +115,8 @@ fn find_or_create_folder(tok: &str, name: &str, parent_id: Option<&str>) -> Resu
         .ok_or_else(|| "Drive did not return folder ID".to_string())
 }
 
-fn upload_multipart(tok: &str, existing_id: Option<&str>, name: &str, parent_id: &str, bytes: &[u8]) -> Result<String, String> {
+/// Returns (file id, Drive's new modifiedTime) so the sync state records the post-upload remote version.
+fn upload_multipart(tok: &str, existing_id: Option<&str>, name: &str, parent_id: &str, bytes: &[u8]) -> Result<(String, String), String> {
     let boundary = "inktex_drive_boundary_987654";
     let meta = if existing_id.is_some() {
         json!({ "name": name })
@@ -83,14 +139,12 @@ fn upload_multipart(tok: &str, existing_id: Option<&str>, name: &str, parent_id:
         .set("Authorization", &format!("Bearer {tok}"))
         .set("Content-Type", &format!("multipart/related; boundary={boundary}"))
         .send_bytes(&body)
-        .map_err(|e| format!("Drive upload failed for {name}: {e}"))?
+        .map_err(|e| drive_err(&format!("Drive upload failed for {name}"), e))?
         .into_json::<Value>()
         .map_err(|e| format!("Invalid upload response: {e}"))?;
 
-    resp["id"]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| "Missing file id after upload".to_string())
+    let id = resp["id"].as_str().ok_or_else(|| "Missing file id after upload".to_string())?;
+    Ok((id.to_string(), resp["modifiedTime"].as_str().unwrap_or("").to_string()))
 }
 
 fn download_file(tok: &str, file_id: &str) -> Result<Vec<u8>, String> {
@@ -98,7 +152,7 @@ fn download_file(tok: &str, file_id: &str) -> Result<Vec<u8>, String> {
     let resp = ureq::get(&format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"))
         .set("Authorization", &format!("Bearer {tok}"))
         .call()
-        .map_err(|e| format!("Drive download failed: {e}"))?;
+        .map_err(|e| drive_err("Drive download failed", e))?;
     let mut out = Vec::new();
     resp.into_reader().read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
@@ -174,9 +228,9 @@ pub fn sync_project_with_drive(root: &Path, project_name: &str) -> Result<DriveS
             .unwrap_or(0);
 
         let last_local_sync = synced_files.get(rel).and_then(|v| v["local_mtime"].as_u64()).unwrap_or(0);
-        let remote_entry = remote_map.get(rel);
+        let remote_entry = remote_map.get(rel).cloned(); // owned: remote_map is updated after upload
 
-        let should_upload = match remote_entry {
+        let should_upload = match &remote_entry {
             None => true,
             Some((_, remote_mtime)) => {
                 let last_remote_mtime = synced_files.get(rel).and_then(|v| v["remote_mtime"].as_str()).unwrap_or("");
@@ -186,17 +240,19 @@ pub fn sync_project_with_drive(root: &Path, project_name: &str) -> Result<DriveS
 
         if should_upload {
             if let Ok(bytes) = fs::read(&abs) {
-                let existing_id = remote_entry.map(|(id, _)| id.as_str());
-                let fid = upload_multipart(&tok, existing_id, rel, &folder_id, &bytes)?;
+                let existing_id = remote_entry.as_ref().map(|(id, _)| id.as_str());
+                let (fid, new_remote_mtime) = upload_multipart(&tok, existing_id, rel, &folder_id, &bytes)?;
                 uploaded += 1;
                 synced_files.insert(
                     rel.clone(),
                     json!({
                         "id": fid,
                         "local_mtime": local_mtime,
-                        "remote_mtime": remote_entry.map(|(_, m)| m.as_str()).unwrap_or(""),
+                        "remote_mtime": new_remote_mtime,
                     }),
                 );
+                // Keep step 2 from re-downloading what we just uploaded.
+                remote_map.insert(rel.clone(), (fid, new_remote_mtime));
             }
         }
     }
