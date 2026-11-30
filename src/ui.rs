@@ -1247,8 +1247,13 @@ impl TexCraftApp {
     }
 
     fn apply_file_edit(&mut self, rel_path: &str, new_content: &str) -> Result<(), String> {
-        let root = self.open_project_root.as_ref().ok_or("No project open")?;
-        let p = safe_path(root, rel_path)?;
+        let root = self.open_project_root.clone().ok_or("No project open")?;
+        let p = safe_path(&root, rel_path)?;
+        let old_text = if self.current_file == rel_path {
+            self.code_text.clone()
+        } else {
+            fs::read_to_string(&p).unwrap_or_default()
+        };
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -1257,15 +1262,19 @@ impl TexCraftApp {
             let _ = fs::copy(&p, bak);
         }
         fs::write(&p, new_content).map_err(|e| e.to_string())?;
+        let _ = record_edit_history(&root, rel_path, &old_text, new_content);
         if self.current_file == rel_path {
+            self.push_undo();
             self.code_text = new_content.to_string();
             self.saved_text = new_content.to_string();
             self.last_edit_time = None;
+            self.last_typing = None;
         }
         if let Some(proj) = &self.open_project {
             log_event(proj, "AI edit file", true, rel_path);
         }
         self.refresh_project_files();
+        self.edit_history_idx = 0;
         Ok(())
     }
 }
@@ -1875,8 +1884,33 @@ impl TexCraftApp {
                         }
                     }
                     ui.separator();
-                    if pop_bar_button(ui, pal, "AI", 12.0, self.show_ai_drawer, pal.text).on_hover_text("Ctrl+Shift+L").clicked() {
-                        self.show_ai_drawer = !self.show_ai_drawer;
+                    {
+                        let ai_bg = if self.show_ai_drawer {
+                            Color32::from_rgb(124, 58, 237)
+                        } else {
+                            Color32::from_rgb(139, 92, 246).gamma_multiply(0.22)
+                        };
+                        let ai_fg = if self.show_ai_drawer { Color32::WHITE } else { pal.accent };
+                        let ai_border = Color32::from_rgb(139, 92, 246).gamma_multiply(0.65);
+                        let galley = ui.painter().layout_no_wrap("✦ AI".to_string(), FontId::proportional(12.0), ai_fg);
+                        let sz = galley.size() + Vec2::new(14.0, 6.0);
+                        let (rect, resp) = ui.allocate_exact_size(sz, Sense::click());
+                        let pop = ui.ctx().animate_bool_responsive(resp.id.with("ai_pop"), resp.hovered());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if ui.is_rect_visible(rect) {
+                            let lift = -1.5 * pop;
+                            if pop > 0.01 {
+                                ui.painter().rect_filled(rect.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(6), Color32::from_black_alpha((32.0 * pop) as u8));
+                            }
+                            ui.painter().rect(rect.translate(Vec2::new(0.0, lift)), CornerRadius::same(6), ai_bg, Stroke::new(1.0, ai_border), egui::StrokeKind::Inside);
+                            let tpos = rect.translate(Vec2::new(0.0, lift)).center() - galley.size() * 0.5;
+                            ui.painter().galley(tpos, galley, ai_fg);
+                        }
+                        if resp.on_hover_text("Ctrl+Shift+L").clicked() {
+                            self.show_ai_drawer = !self.show_ai_drawer;
+                        }
                     }
                     if pop_bar_button(ui, pal, "History", 12.0, self.show_edit_history, pal.text).on_hover_text("Edit History").clicked() {
                         self.show_edit_history = !self.show_edit_history;
@@ -2699,10 +2733,12 @@ impl TexCraftApp {
         });
         ui.add_space(2.0);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            match self.ribbon_tab {
-                0 => {
+        let avail_w = ui.available_width();
+        match self.ribbon_tab {
+            0 => {
+                let single_row = avail_w >= 860.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     ribbon_group(ui, pal, "Undo", |ui| {
                         if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo")).on_hover_text("Undo (Ctrl+Z)").clicked() {
                             self.undo();
@@ -2766,25 +2802,22 @@ impl TexCraftApp {
                             }
                         });
                     });
-                    ribbon_group(ui, pal, "Paragraph", |ui| {
-                        if pop_bar_button(ui, pal, "• List", 12.0, false, pal.text).on_hover_text("Bulleted list").clicked() {
-                            self.insert_snippet("\\begin{itemize}\n  \\item \n\\end{itemize}\n");
-                        }
-                        if pop_bar_button(ui, pal, "1. List", 12.0, false, pal.text).on_hover_text("Numbered list").clicked() {
-                            self.insert_snippet("\\begin{enumerate}\n  \\item \n\\end{enumerate}\n");
-                        }
-                        for (lbl, tip, env) in [("Left", "Align left (Ctrl+L)", "flushleft"), ("Center", "Center (Ctrl+E)", "center"), ("Right", "Align right (Ctrl+R)", "flushright")] {
-                            if pop_bar_button(ui, pal, lbl, 12.0, false, pal.text).on_hover_text(tip).clicked() {
-                                self.wrap(&format!("\n\\begin{{{env}}}\n"), &format!("\n\\end{{{env}}}\n"));
-                            }
-                        }
-                        if pop_bar_button(ui, pal, "% Comment", 12.0, false, pal.text).on_hover_text("Toggle comment (Ctrl+/)").clicked() {
-                            self.push_undo();
-                            toggle_comment(&mut self.code_text, self.cursor_range);
-                            self.last_edit_time = Some(Instant::now());
-                        }
+                    if single_row {
+                        self.ui_paragraph_group(ui, pal);
+                    }
+                });
+                if !single_row {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        self.ui_paragraph_group(ui, pal);
                     });
                 }
+            }
+            _ => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    match self.ribbon_tab {
                 1 => {
                     ribbon_group(ui, pal, "Illustrations", |ui| {
                         if ui.button("Image").clicked() {
@@ -2864,6 +2897,29 @@ impl TexCraftApp {
                         }
                     });
                 }
+                    }
+                });
+            }
+        }
+    }
+
+    fn ui_paragraph_group(&mut self, ui: &mut Ui, pal: ThemePalette) {
+        ribbon_group(ui, pal, "Paragraph", |ui| {
+            if pop_bar_button(ui, pal, "• List", 12.0, false, pal.text).on_hover_text("Bulleted list").clicked() {
+                self.insert_snippet("\\begin{itemize}\n  \\item \n\\end{itemize}\n");
+            }
+            if pop_bar_button(ui, pal, "1. List", 12.0, false, pal.text).on_hover_text("Numbered list").clicked() {
+                self.insert_snippet("\\begin{enumerate}\n  \\item \n\\end{enumerate}\n");
+            }
+            for (lbl, tip, env) in [("Left", "Align left (Ctrl+L)", "flushleft"), ("Center", "Center (Ctrl+E)", "center"), ("Right", "Align right (Ctrl+R)", "flushright")] {
+                if pop_bar_button(ui, pal, lbl, 12.0, false, pal.text).on_hover_text(tip).clicked() {
+                    self.wrap(&format!("\n\\begin{{{env}}}\n"), &format!("\n\\end{{{env}}}\n"));
+                }
+            }
+            if pop_bar_button(ui, pal, "% Comment", 12.0, false, pal.text).on_hover_text("Toggle comment (Ctrl+/)").clicked() {
+                self.push_undo();
+                toggle_comment(&mut self.code_text, self.cursor_range);
+                self.last_edit_time = Some(Instant::now());
             }
         });
     }
@@ -3041,6 +3097,7 @@ impl TexCraftApp {
                 }
                 let acc_btn = egui::Button::new(RichText::new("Accept Changes").color(Color32::WHITE)).fill(pal.green);
                 if ui.add(acc_btn).clicked() {
+                    self.push_undo();
                     self.code_text = prop.to_string();
                     self.save_current_file();
                     self.ai_diff_proposal = None;
@@ -3161,7 +3218,7 @@ impl TexCraftApp {
                         let scale = (avail_w / sz.x).min(1.0);
                         ui.image((tex.id(), sz * scale));
                     });
-                } else if self.pdf_rendering || (self.compiling && self.pdf_pages.is_empty()) {
+                } else if self.pdf_rendering || self.compiling {
                     let top_pad = ((preview_h - 90.0) * 0.45).max(16.0);
                     ui.vertical(|ui| {
                         ui.add_space(top_pad);
@@ -3715,6 +3772,7 @@ impl TexCraftApp {
             let mut del_tpl: Option<String> = None;
             egui::Window::new("LaTeX Templates")
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([480.0, 360.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
@@ -3953,6 +4011,7 @@ impl TexCraftApp {
             let mut open = true;
             egui::Window::new("Activity Logs")
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([560.0, 380.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
@@ -3981,6 +4040,7 @@ impl TexCraftApp {
             let mut jump_req: Option<(String, usize)> = None;
             egui::Window::new("Edit History")
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([740.0, 440.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
@@ -4199,6 +4259,7 @@ impl TexCraftApp {
             let mut open = true;
             egui::Window::new("Neural Network Diagram (PlotNeuralNet)")
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([460.0, 320.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
@@ -4243,6 +4304,7 @@ impl TexCraftApp {
             let mut open = true;
             egui::Window::new("LaTeX Symbols & Structures")
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([420.0, 260.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
@@ -4292,6 +4354,7 @@ impl TexCraftApp {
             let mut open = true;
             egui::Window::new("Help me write (Ctrl+K)")
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([440.0, 220.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
@@ -4312,8 +4375,10 @@ impl TexCraftApp {
                         });
                         ui.horizontal(|ui| {
                             if ui.button("Insert / Replace").clicked() {
+                                self.push_undo();
                                 let c = insert_at_cursor(&mut self.code_text, self.cursor_range, &res);
-                                self.cursor_range = Some((c, c));
+                                self.after_edit(c);
+                                self.save_current_file();
                                 self.show_hw_dlg = false;
                             }
                             if ui.button("Discard").clicked() {
@@ -4332,6 +4397,7 @@ impl TexCraftApp {
             let mut open = true;
             egui::Window::new("Cloud Live Sync & Share")
                 .open(&mut open)
+                .collapsible(false)
                 .default_size([480.0, 360.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
@@ -4646,7 +4712,7 @@ fn search_box(ui: &mut Ui, pal: ThemePalette, text: &mut String, hint: &str, wid
 /// A captioned group of ribbon commands (like Word's "Font" or "Paragraph"), followed by a divider.
 fn ribbon_group(ui: &mut Ui, pal: ThemePalette, caption: &str, add: impl FnOnce(&mut Ui)) {
     ui.vertical(|ui| {
-        ui.horizontal(add);
+        ui.horizontal_wrapped(add);
         ui.label(RichText::new(caption).size(10.5).color(pal.muted));
     });
     ui.separator();

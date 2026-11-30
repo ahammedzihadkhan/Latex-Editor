@@ -48,7 +48,15 @@ no code fences, and do not repeat the surrounding text. Match the document's lan
 existing \\cite, \\ref and \\label commands; never invent citations, data or results (write \\cite{TODO} where a source is needed).";
 
 pub const CLAUDE_MODELS: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
-pub const GEMINI_MODELS: &[&str] = &["gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-pro-latest", "gemini-3.5-flash"];
+pub const GEMINI_MODELS: &[&str] = &[
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+    "gemini-pro-latest",
+];
 
 /// Models offered in the picker: the env choice first, then the known ones.
 pub fn model_list(var: &str, known: &[&str]) -> Vec<String> {
@@ -1134,9 +1142,9 @@ pub fn ask_ai(b: &Value) -> Result<String, String> {
         }
         "gemini" => {
             let auth = get_gemini_auth()?;
-            let picked = model_of(b, "GEMINI_MODEL", "gemini-3.8-flash")?;
+            let picked = model_of(b, "GEMINI_MODEL", "gemini-4-hydrogen")?;
             let mut candidates = vec![picked];
-            for fb in ["gemini-flash-lite-latest", "gemini-3.8-flash", "gemini-flash-latest"] {
+            for fb in ["gemini-3.8-flash", "gemini-flash-latest", "gemini-4-hydrogen"] {
                 if !candidates.contains(&fb.to_string()) {
                     candidates.push(fb.to_string());
                 }
@@ -1278,9 +1286,9 @@ pub fn chat_stream(b: &Value, emit: Emit) -> Result<Value, String> {
         }
         "gemini" => {
             let auth = get_gemini_auth()?;
-            let picked = model_of(b, "GEMINI_MODEL", "gemini-3.8-flash")?;
+            let picked = model_of(b, "GEMINI_MODEL", "gemini-4-hydrogen")?;
             let mut candidates = vec![picked];
-            for fb in ["gemini-flash-lite-latest", "gemini-3.8-flash", "gemini-flash-latest"] {
+            for fb in ["gemini-3.8-flash", "gemini-flash-latest", "gemini-4-hydrogen"] {
                 if !candidates.contains(&fb.to_string()) {
                     candidates.push(fb.to_string());
                 }
