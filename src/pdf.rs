@@ -96,7 +96,6 @@ fn sort_reading_order(mut chars: Vec<PdfChar>) -> Vec<PdfChar> {
         return chars;
     }
     chars.sort_by(|a, b| a.y0.total_cmp(&b.y0).then_with(|| a.x0.total_cmp(&b.x0)));
-    let mut out = Vec::with_capacity(chars.len());
     let mut line_start = 0;
     while line_start < chars.len() {
         let mut line_mid = (chars[line_start].y0 + chars[line_start].y1) * 0.5;
@@ -114,10 +113,46 @@ fn sort_reading_order(mut chars: Vec<PdfChar>) -> Vec<PdfChar> {
             }
         }
         chars[line_start..line_end].sort_by(|a, b| a.x0.total_cmp(&b.x0));
-        out.extend_from_slice(&chars[line_start..line_end]);
         line_start = line_end;
     }
-    out
+    chars
+}
+
+fn render_one_page<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    cache: &RenderCache<'a>,
+    interp_cache: &InterpreterCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    render_settings: &RenderSettings,
+    pixmap_settings: &PixmapSettings,
+    extract_text: bool,
+) -> RenderedPage {
+    let (pt_w, pt_h) = page.render_dimensions();
+    let pixmap = render(page, cache, interpreter_settings, render_settings, pixmap_settings);
+    let image = ColorImage::from_rgba_premultiplied(
+        [pixmap.width() as usize, pixmap.height() as usize],
+        pixmap.data_as_u8_slice(),
+    );
+    let chars = if extract_text {
+        let mut state = Context::new(
+            page.initial_transform(true).to_kurbo(),
+            Rect::new(0.0, 0.0, pt_w as f64, pt_h as f64),
+            interp_cache,
+            page.xref(),
+            interpreter_settings.clone(),
+        );
+        let mut extractor = PdfTextExtractor { chars: Vec::new() };
+        interpret_page(page, &mut state, &mut extractor);
+        sort_reading_order(extractor.chars)
+    } else {
+        Vec::new()
+    };
+    RenderedPage {
+        image,
+        pt_width: pt_w,
+        pt_height: pt_h,
+        chars,
+    }
 }
 
 /// Render up to `max_pages` pages of a PDF file into egui ColorImages using pure-Rust hayro.
@@ -125,8 +160,12 @@ pub fn render_pdf_file(path: &Path, scale: f32, max_pages: usize) -> Result<Vec<
     let bytes = std::fs::read(path).map_err(|e| format!("Failed to read PDF: {e}"))?;
     let pdf = Pdf::new(bytes).map_err(|e| format!("Failed to parse PDF: {e:?}"))?;
 
-    let cache = RenderCache::new();
-    let interp_cache = InterpreterCache::new();
+    let pages = pdf.pages();
+    let count = pages.len().min(max_pages);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
     let pixmap_settings = PixmapSettings {
@@ -136,35 +175,45 @@ pub fn render_pdf_file(path: &Path, scale: f32, max_pages: usize) -> Result<Vec<
     };
     let extract_text = max_pages > 1 || scale >= 0.8;
 
-    let mut out = Vec::with_capacity(pdf.pages().len().min(max_pages));
-    for page in pdf.pages().iter().take(max_pages) {
-        let (pt_w, pt_h) = page.render_dimensions();
-        let pixmap = render(page, &cache, &interpreter_settings, &render_settings, &pixmap_settings);
-        let w = pixmap.width() as usize;
-        let h = pixmap.height() as usize;
-        let image = ColorImage::from_rgba_premultiplied([w, h], pixmap.data_as_u8_slice());
-
-        let chars = if extract_text {
-            let mut state = Context::new(
-                page.initial_transform(true).to_kurbo(),
-                Rect::new(0.0, 0.0, pt_w as f64, pt_h as f64),
-                &interp_cache,
-                page.xref(),
-                interpreter_settings.clone(),
-            );
-            let mut extractor = PdfTextExtractor { chars: Vec::new() };
-            interpret_page(page, &mut state, &mut extractor);
-            sort_reading_order(extractor.chars)
-        } else {
-            Vec::new()
-        };
-
-        out.push(RenderedPage {
-            image,
-            pt_width: pt_w,
-            pt_height: pt_h,
-            chars,
-        });
+    if count == 1 {
+        let cache = RenderCache::new();
+        let interp_cache = InterpreterCache::new();
+        return Ok(vec![render_one_page(
+            &pages[0],
+            &cache,
+            &interp_cache,
+            &interpreter_settings,
+            &render_settings,
+            &pixmap_settings,
+            extract_text,
+        )]);
     }
+
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(4).min(count);
+    let chunk_size = count.div_ceil(workers);
+    let mut out = Vec::with_capacity(count);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = pages[..count]
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let interp_set = &interpreter_settings;
+                let ren_set = &render_settings;
+                let pix_set = &pixmap_settings;
+                s.spawn(move || {
+                    let cache = RenderCache::new();
+                    let interp_cache = InterpreterCache::new();
+                    chunk
+                        .iter()
+                        .map(|p| render_one_page(p, &cache, &interp_cache, interp_set, ren_set, pix_set, extract_text))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(mut part) = h.join() {
+                out.append(&mut part);
+            }
+        }
+    });
     Ok(out)
 }

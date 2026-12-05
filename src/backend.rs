@@ -56,7 +56,8 @@ updated lines\n\
 You may put multiple <find>...</find><with>...</with> pairs inside one <replace> block or emit multiple <replace> blocks across files.\n\
 3. Use <edit file=\"relative/path.tex\">\n...\n</edit> only when creating a new file or doing a complete rewrite of a short file.\n\
 4. Preserve existing \\cite, \\ref, and \\label keys unless fixing broken ones. Never invent citations, data, or non-existent packages.\n\
-5. End with a short 1-sentence summary of the changes made so the user can give follow-up instructions next turn.";
+5. End with a short 1-sentence summary of the changes made so the user can give follow-up instructions next turn.\n\
+6. NEVER claim you applied edits or write \"[Files: ...]\" without emitting actual <replace> or <edit> XML blocks in that same response.";
 
 /// "Help me write" (like Gemini in Google Docs): writes at the cursor or rewrites a selection, given nearby text.
 pub const WRITE_SYSTEM: &str = "You are the writing assistant inside a LaTeX editor, like Help me write in Google Docs. \
@@ -226,6 +227,104 @@ pub fn delete_history_files(root: &Path, names: &[String]) -> Result<(usize, u64
         }
     }
     Ok((deleted, freed))
+}
+
+/// Rename a cached PDF history snapshot in `<project>/.history`, preserving its `<unix_secs>-` prefix.
+pub fn rename_history_file(root: &Path, old_name: &str, new_label: &str) -> Result<String, String> {
+    let mut comps = Path::new(old_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) if old_name.to_lowercase().ends_with(".pdf") => {}
+        _ => return Err(format!("Invalid history filename: {old_name}")),
+    }
+    let (secs_str, _) = old_name
+        .split_once('-')
+        .filter(|(s, _)| s.parse::<u64>().is_ok())
+        .ok_or_else(|| format!("Invalid history filename: {old_name}"))?;
+
+    let hist_dir = root.join(".history");
+    let src = hist_dir.join(old_name);
+    if !src.is_file() {
+        return Err(format!("History file not found: {old_name}"));
+    }
+
+    let trimmed = new_label.trim();
+    let stem = trimmed
+        .strip_suffix(".pdf")
+        .or_else(|| trimmed.strip_suffix(".PDF"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.contains("..")
+        || stem.chars().any(|c| matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control())
+    {
+        return Err("Invalid PDF history name".into());
+    }
+
+    let new_name = format!("{secs_str}-{stem}.pdf");
+    if new_name == old_name {
+        return Ok(new_name);
+    }
+    let dst = hist_dir.join(&new_name);
+    if dst.exists() {
+        return Err(format!("'{stem}.pdf' already exists in history"));
+    }
+    fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+    Ok(new_name)
+}
+
+/// Fast deterministic 64-bit FNV-1a hash helper.
+pub fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Compute a deterministic fingerprint of all LaTeX/source inputs for `target` so identical sources can skip recompiling.
+pub fn project_latex_fingerprint(root: &Path, target: &str) -> u64 {
+    fn fnv_mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+
+    let mut h: u64 = 0xcbf29ce484222325;
+    fnv_mix(&mut h, target.as_bytes());
+    fnv_mix(&mut h, &[0xff]);
+
+    let mut files = Vec::new();
+    walk(root, root, &mut files);
+    files.sort();
+    for rel in files {
+        fnv_mix(&mut h, rel.as_bytes());
+        fnv_mix(&mut h, &[0xff]);
+        let path = root.join(&rel);
+        let lower = rel.to_lowercase();
+        let is_text = [".tex", ".bib", ".sty", ".cls", ".txt", ".csv"]
+            .iter()
+            .any(|ext| lower.ends_with(ext));
+        if is_text {
+            match fs::read(&path) {
+                Ok(bytes) => fnv_mix(&mut h, &bytes),
+                Err(_) => fnv_mix(&mut h, &[0xfd]),
+            }
+        } else if let Ok(meta) = fs::metadata(&path) {
+            fnv_mix(&mut h, &meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+                    fnv_mix(&mut h, &dur.as_secs().to_le_bytes());
+                    fnv_mix(&mut h, &dur.subsec_nanos().to_le_bytes());
+                }
+            }
+        }
+        fnv_mix(&mut h, &[0xfe]);
+    }
+    h
 }
 
 /// Keep a copy of a successful build; only the newest HISTORY_KEEP copies stay, to bound disk use.
@@ -1057,18 +1156,29 @@ fn tag_bounds(is_rep: bool) -> (&'static str, &'static str) {
 }
 
 fn extract_file_attr(attrs: &str) -> String {
-    let Some(after) = attrs.split("file=").nth(1) else {
-        return String::new();
-    };
-    let trimmed = after.trim_start();
-    let raw = if let Some(s) = trimmed.strip_prefix('"') {
-        s.split('"').next().unwrap_or("")
-    } else if let Some(s) = trimmed.strip_prefix('\'') {
-        s.split('\'').next().unwrap_or("")
-    } else {
-        ""
-    };
-    raw.trim().replace('\\', "/")
+    for key in ["file", "name", "path"] {
+        let mut search = attrs;
+        while let Some(pos) = search.find(key) {
+            let before_ok = pos == 0 || search[..pos].ends_with(char::is_whitespace);
+            let after_key = search[pos + key.len()..].trim_start();
+            if before_ok {
+                if let Some(after_eq) = after_key.strip_prefix('=') {
+                    let v = after_eq.trim_start();
+                    let raw = if let Some(s) = v.strip_prefix('"') {
+                        s.split('"').next().unwrap_or("")
+                    } else if let Some(s) = v.strip_prefix('\'') {
+                        s.split('\'').next().unwrap_or("")
+                    } else {
+                        v.split_whitespace().next().unwrap_or("")
+                    };
+                    let norm = raw.trim().replace('\\', "/");
+                    return norm.strip_prefix("./").unwrap_or(&norm).to_string();
+                }
+            }
+            search = &search[pos + key.len()..];
+        }
+    }
+    String::new()
 }
 
 fn strip_tag_edges(s: &str) -> String {
@@ -1116,7 +1226,8 @@ pub fn parse_ai_actions(text: &str) -> Vec<AiFileAction> {
                 }
             } else {
                 let content = body.strip_prefix("\r\n").or_else(|| body.strip_prefix('\n')).unwrap_or(body).trim_end();
-                out.push(AiFileAction { file, kind: AiEditKind::FullFile(format!("{content}\n")) });
+                let cleaned = strip_fences(content);
+                out.push(AiFileAction { file, kind: AiEditKind::FullFile(format!("{cleaned}\n")) });
             }
         }
         rest = &body_start[end + close_tag.len()..];
@@ -1672,17 +1783,61 @@ fn post(req: ureq::Request, body: Value) -> Result<Value, String> {
     }
 }
 
+fn format_errors_for_prompt(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Some(arr) = v.as_array() {
+        let lines: Vec<String> = arr
+            .iter()
+            .filter_map(|e| {
+                if let Some(s) = e.as_str() {
+                    let t = s.trim();
+                    return (!t.is_empty()).then(|| t.to_string());
+                }
+                let msg = e["msg"].as_str().unwrap_or("").trim();
+                if msg.is_empty() {
+                    return None;
+                }
+                let file = e["file"].as_str().unwrap_or("").trim();
+                let line = e["line"].as_u64().unwrap_or(0);
+                if file.is_empty() && line == 0 {
+                    Some(msg.to_string())
+                } else if file.is_empty() {
+                    Some(format!("line {line}: {msg}"))
+                } else {
+                    Some(format!("{file}:{line}: {msg}"))
+                }
+            })
+            .collect();
+        if !lines.is_empty() {
+            return lines.join("\n");
+        }
+    }
+    "none".into()
+}
+
 pub fn ask_ai(b: &Value) -> Result<String, String> {
     let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
-    let write = s("mode") == "write";
+    let write = s("mode") == "write" || s("system") == WRITE_SYSTEM;
     let system = if write { WRITE_SYSTEM } else { SYSTEM };
-    let errors = if s("errors").is_empty() { "none".into() } else { s("errors") };
+    let errors = format_errors_for_prompt(&b["errors"]);
+    let log_tail = s("log");
     let prompt = if write {
         format!("REQUEST:\n{}\n\n{}", s("instruction"), s("text"))
-    } else {
+    } else if log_tail.trim().is_empty() {
         format!("INSTRUCTION:\n{}\n\nCOMPILE ERRORS:\n{errors}\n\nFILE:\n{}", s("instruction"), s("text"))
+    } else {
+        format!(
+            "INSTRUCTION:\n{}\n\nCOMPILE ERRORS:\n{errors}\n\nCOMPILE LOG TAIL:\n{log_tail}\n\nFILE:\n{}",
+            s("instruction"),
+            s("text")
+        )
     };
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(900)).build();
+    let agent = http_agent();
     let text: String = match s("provider").as_str() {
         "claude" => {
             let key = get_claude_key()?;
@@ -1743,14 +1898,37 @@ pub fn ask_ai(b: &Value) -> Result<String, String> {
 
 type Emit<'a> = &'a mut dyn FnMut(Value) -> std::io::Result<()>;
 
+static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static OLLAMA_PROBE_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+fn http_agent() -> &'static ureq::Agent {
+    HTTP_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(300))
+            .build()
+    })
+}
+
+fn ollama_probe_agent() -> &'static ureq::Agent {
+    OLLAMA_PROBE_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(800))
+            .build()
+    })
+}
+
 fn ollama_url() -> String {
     env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into())
 }
 
 /// Models on the local Ollama server, if it's running.
 pub fn ollama_models() -> Vec<String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(800)).build();
-    agent.get(&format!("{}/api/tags", ollama_url())).call().ok().and_then(|r| r.into_json::<Value>().ok())
+    ollama_probe_agent()
+        .get(&format!("{}/api/tags", ollama_url()))
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<Value>().ok())
         .map(|v| v["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str().map(String::from)).collect())
         .unwrap_or_default()
 }
@@ -1786,7 +1964,7 @@ pub fn chat_stream(b: &Value, emit: Emit) -> Result<Value, String> {
     let msgs = b["messages"].as_array().filter(|m| !m.is_empty()).ok_or("no messages")?;
     let system = if b["mode"].as_str() == Some("agent") { AGENT_SYSTEM } else { CHAT_SYSTEM };
     let text_of = |m: &Value| m["text"].as_str().or(m["content"].as_str()).unwrap_or("").to_string();
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(300)).build();
+    let agent = http_agent();
     let out = |e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::Interrupted {
             "Stopped".to_string()
@@ -2361,5 +2539,67 @@ good cite\n\
         assert_eq!(rem, vec![("200-main.pdf".into(), 200, 128)]);
         assert!(hist.join("edits.json").is_file());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rename_history_file_preserves_timestamp_and_blocks_traversal() {
+        let root = env::temp_dir().join(format!("latex-ai-editor-renhist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let hist = root.join(".history");
+        fs::create_dir_all(&hist).unwrap();
+        fs::write(hist.join("100-main.pdf"), vec![1u8; 32]).unwrap();
+
+        let renamed = rename_history_file(&root, "100-main.pdf", "Draft v2").unwrap();
+        assert_eq!(renamed, "100-Draft v2.pdf");
+        assert!(rename_history_file(&root, "100-Draft v2.pdf", "../evil").is_err());
+        assert!(rename_history_file(&root, "100-Draft v2.pdf", "   ").is_err());
+        assert_eq!(history_with_sizes(&root), vec![("100-Draft v2.pdf".into(), 100, 32)]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn project_latex_fingerprint_tracks_tex_changes_and_ignores_pdf() {
+        let root = env::temp_dir().join(format!("latex-ai-editor-fp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("main.tex"), "\\documentclass{article}\n\\begin{document}Hi\\end{document}\n").unwrap();
+
+        let fp1 = project_latex_fingerprint(&root, "main.tex");
+        fs::write(root.join("main.pdf"), b"%PDF-1.4\n").unwrap();
+        assert_eq!(fp1, project_latex_fingerprint(&root, "main.tex"));
+
+        fs::write(root.join("main.tex"), "\\documentclass{article}\n\\begin{document}Hi!\\end{document}\n").unwrap();
+        let fp2 = project_latex_fingerprint(&root, "main.tex");
+        assert_ne!(fp1, fp2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parse_ai_actions_accepts_name_attr_spaces_and_fenced_edit() {
+        let reply = concat!(
+            "<replace name=\"main.tex\">\n<find>\nfoo\n</find>\n<with>\nbar\n</with>\n</replace>\n",
+            "<replace file = './chapters/intro.tex'>\n<find>\nold\n</find>\n<with>\nnew\n</with>\n</replace>\n",
+            "<edit file=\"clean.tex\">\n```latex\n\\section{Hi}\n```\n</edit>"
+        );
+        let acts = parse_ai_actions(reply);
+        assert_eq!(acts.len(), 3);
+        assert_eq!(acts[0].file, "main.tex");
+        assert_eq!(acts[1].file, "chapters/intro.tex");
+        assert_eq!(acts[2].file, "clean.tex");
+        assert_eq!(acts[2].kind, AiEditKind::FullFile("\\section{Hi}\n".into()));
+    }
+
+    #[test]
+    fn format_errors_for_prompt_handles_array_and_string() {
+        let arr = json!([
+            {"file": "main.tex", "line": 12, "msg": "Undefined control sequence"},
+            {"file": "", "line": 0, "msg": "Emergency stop"}
+        ]);
+        assert_eq!(
+            format_errors_for_prompt(&arr),
+            "main.tex:12: Undefined control sequence\nEmergency stop"
+        );
+        assert_eq!(format_errors_for_prompt(&json!([])), "none");
+        assert_eq!(format_errors_for_prompt(&json!("line 4: bad")), "line 4: bad");
     }
 }

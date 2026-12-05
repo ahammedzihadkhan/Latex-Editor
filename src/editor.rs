@@ -6,6 +6,7 @@ use eframe::egui::{FontFamily, FontId};
 pub fn highlight_latex(text: &str, pal: ThemePalette, font_size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.text.reserve(text.len());
+    job.sections.reserve(text.len() / 8);
     let font_id = FontId::new(font_size, FontFamily::Monospace);
 
     let normal = TextFormat { font_id: font_id.clone(), color: pal.text, ..Default::default() };

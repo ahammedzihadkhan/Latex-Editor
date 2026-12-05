@@ -234,19 +234,13 @@ impl ThemeKind {
         let p = self.palette();
         let mut v = if p.is_dark { Visuals::dark() } else { Visuals::light() };
         v.panel_fill = p.panel;
-        v.window_fill = p.panel;
         v.extreme_bg_color = p.bg;
         v.faint_bg_color = p.surface;
         v.code_bg_color = p.bg;
         v.override_text_color = Some(p.text);
         v.selection.bg_fill = p.accent.linear_multiply(0.32);
         v.selection.stroke = Stroke::new(1.0, p.accent);
-        let frosted_shadow = Shadow {
-            offset: [0, 8],
-            blur: 26,
-            spread: 1,
-            color: Color32::from_rgba_unmultiplied(0, 0, 0, if p.is_dark { 110 } else { 36 }),
-        };
+        let frosted_shadow = p.frosted_shadow();
         v.window_stroke = Stroke::new(1.0, p.glass_border_color());
         v.window_fill = p.glass_menu_color();
         v.window_corner_radius = CornerRadius::same(10);
@@ -350,17 +344,21 @@ impl ThemePalette {
         }
     }
 
+    pub fn frosted_shadow(self) -> Shadow {
+        Shadow {
+            offset: [0, 8],
+            blur: 26,
+            spread: 1,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if self.is_dark { 110 } else { 36 }),
+        }
+    }
+
     pub fn glass_menu_frame(self) -> Frame {
         Frame::new()
             .fill(self.glass_menu_color())
             .stroke(Stroke::new(1.0, self.glass_border_color()))
             .corner_radius(CornerRadius::same(10))
-            .shadow(Shadow {
-                offset: [0, 8],
-                blur: 26,
-                spread: 1,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, if self.is_dark { 110 } else { 36 }),
-            })
+            .shadow(self.frosted_shadow())
             .inner_margin(Margin::same(6))
     }
 

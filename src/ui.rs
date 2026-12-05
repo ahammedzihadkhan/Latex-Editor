@@ -1,10 +1,11 @@
 use crate::backend::{
     apply_ai_action_to_text, ask_ai, builtin_google_client, chat_stream, compile_tex, compute_line_diff,
-    delete_history_files, delete_template, get_claude_key, get_gemini_auth, get_gemini_key, google_oauth_info,
-    history_with_sizes, import_template_from_url, import_zip, in_progress_edit_files, inject_project_context,
-    list_projects, list_templates, load_chat_sessions, load_edit_history, log_event, make_diagram, model_list,
-    new_project, ollama_models, parse_ai_actions, parse_google_client_json, profile, project_dir, read_log,
-    record_edit_history, safe_path, save_asset, save_chat_sessions, save_claude_key, save_gemini_key,
+    delete_history_files, delete_template, fnv1a_bytes, get_claude_key, get_gemini_auth, get_gemini_key,
+    google_oauth_info, history_with_sizes, import_template_from_url, import_zip, in_progress_edit_files,
+    inject_project_context, list_projects, list_templates, load_chat_sessions, load_edit_history, log_event,
+    make_diagram, model_list, new_project, ollama_models, parse_ai_actions, parse_google_client_json, profile,
+    project_dir, project_latex_fingerprint, read_log, record_edit_history, rename_history_file, safe_path, save_asset,
+    save_chat_sessions, save_claude_key, save_gemini_key,
     save_profile, sign_out_claude, sign_out_google, start_google_oauth_login, strip_edit_blocks_for_display,
     strip_fences, synctex, synctex_forward, walk, AiEditKind, DiffLine, DiffLineKind, EditHistoryEntry, CLAUDE_MODELS,
     EDIT_HISTORY_KEEP, GEMINI_MODELS, LOGO, WRITE_SYSTEM,
@@ -254,19 +255,25 @@ pub struct TexCraftApp {
     code_scroll_to_line: Option<usize>,
     code_flash_line: Option<(usize, Instant)>,
     gutter_cache_lines: usize,
-    gutter_cache_errs: Vec<usize>,
+    gutter_cache_hash: u64,
+    gutter_cache_err_sig: u64,
     gutter_cache_text: String,
+    galley_cache: Option<(u64, usize, u32, ThemeKind, Arc<egui::Galley>)>,
 
     // File actions
     show_new_file_dlg: bool,
     new_file_name: String,
     rename_file_target: Option<String>,
     rename_file_input: String,
+    rename_history_target: Option<String>,
+    rename_history_input: String,
     confirm_delete_file: Option<String>,
 
     // Compile & PDF
     compiling: bool,
     has_compiled: bool,
+    last_compiled_hash: Option<u64>,
+    pending_compile_hash: Option<u64>,
     compile_log: String,
     compile_errors: Vec<CompileError>,
     show_logs_drawer: bool,
@@ -447,17 +454,23 @@ impl TexCraftApp {
             code_scroll_to_line: None,
             code_flash_line: None,
             gutter_cache_lines: 0,
-            gutter_cache_errs: vec![],
+            gutter_cache_hash: 0,
+            gutter_cache_err_sig: 0,
             gutter_cache_text: String::new(),
+            galley_cache: None,
 
             show_new_file_dlg: false,
             new_file_name: String::new(),
             rename_file_target: None,
             rename_file_input: String::new(),
+            rename_history_target: None,
+            rename_history_input: String::new(),
             confirm_delete_file: None,
 
             compiling: false,
             has_compiled: false,
+            last_compiled_hash: None,
+            pending_compile_hash: None,
             compile_log: String::new(),
             compile_errors: vec![],
             show_logs_drawer: false,
@@ -583,6 +596,13 @@ impl TexCraftApp {
                 self.open_project_root = Some(root.clone());
                 self.load_project_chat_sessions();
                 self.has_compiled = false;
+                self.last_compiled_hash = None;
+                self.pending_compile_hash = None;
+                self.galley_cache = None;
+                self.gutter_cache_lines = 0;
+                self.autofix_attempts = 0;
+                self.autofix_pending = false;
+                self.rename_history_target = None;
                 self.compile_errors.clear();
                 self.compile_log.clear();
                 self.ai_diff_proposal = None;
@@ -754,6 +774,25 @@ impl TexCraftApp {
                 .unwrap_or_else(|| "main.tex".into())
         };
 
+        let fp = project_latex_fingerprint(&root, &target);
+        let out_pdf = root.join(std::path::Path::new(&target).with_extension("pdf"));
+        if self.has_compiled && self.last_compiled_hash == Some(fp) && out_pdf.is_file() {
+            self.set_status("No LaTeX changes since last compile — PDF is up to date", false);
+            if self.agent_run.as_ref().is_some_and(|r| r.awaiting_compile) {
+                if let Some(run) = self.agent_run.take() {
+                    if let Some(msg) = self
+                        .session_index_by_id(run.session_id)
+                        .and_then(|i| self.chat_sessions[i].messages.get_mut(run.assistant_msg_idx))
+                    {
+                        msg.compile_status = Some(TurnCompileStatus::Success { ms: 0 });
+                    }
+                    self.persist_chat_sessions();
+                }
+            }
+            return;
+        }
+
+        self.pending_compile_hash = Some(fp);
         self.compiling = true;
         self.set_status(format!("Compiling {target}..."), false);
         let tx = self.bg_tx.clone();
@@ -833,7 +872,7 @@ impl TexCraftApp {
             }
         }
 
-        // Plain-text fallback when .synctex.gz is unavailable
+        // Plain-text fallback when .synctex.gz is unavailable or misses
         if target.is_none() {
             if let Some(page) = self.pdf_pages.get(page_idx) {
                 if let Some(cidx) = nearest_pdf_char(&page.chars, pt_x, pt_y) {
@@ -849,48 +888,67 @@ impl TexCraftApp {
                     {
                         hi += 1;
                     }
+                    let is_word_ch = |i: usize| page.chars[i].text.chars().any(|c| c.is_alphanumeric());
+                    let mut w_lo = cidx;
+                    while w_lo > lo && is_word_ch(w_lo - 1) {
+                        w_lo -= 1;
+                    }
+                    let mut w_hi = cidx;
+                    while w_hi < hi && is_word_ch(w_hi + 1) {
+                        w_hi += 1;
+                    }
+                    let clicked_word: String = extract_selected_pdf_text(&page.chars, w_lo, w_hi)
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase();
+
                     let line_str = extract_selected_pdf_text(&page.chars, lo, hi);
                     let words: Vec<String> = line_str
                         .split_whitespace()
                         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
                         .filter(|w| w.len() >= 3)
                         .collect();
-                    let phrase = if words.len() >= 3 {
-                        words[..words.len().min(5)].join(" ")
-                    } else {
-                        words.join(" ")
+                    let left_words = extract_selected_pdf_text(&page.chars, lo, w_hi)
+                        .split_whitespace()
+                        .filter(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).len() >= 3)
+                        .count();
+                    let center = left_words.saturating_sub(1);
+                    let p_start = center.saturating_sub(2).min(words.len().saturating_sub(5));
+                    let p_end = (p_start + 5).min(words.len());
+                    let phrase = words[p_start..p_end].join(" ");
+
+                    let find_in_text = |txt: &str, needle: &str| -> Option<usize> {
+                        txt.lines()
+                            .enumerate()
+                            .find(|(_, l)| plain_latex_line(l).contains(needle))
+                            .map(|(i, _)| i + 1)
                     };
-                    if phrase.len() >= 6 {
+                    let search_files = |needle: &str| -> Option<(String, usize)> {
                         if !self.current_file.is_empty() {
-                            if let Some((ln_idx, _)) = self
-                                .code_text
-                                .lines()
-                                .enumerate()
-                                .find(|(_, l)| plain_latex_line(l).contains(&phrase))
-                            {
-                                target = Some((self.current_file.clone(), ln_idx + 1));
+                            if let Some(ln) = find_in_text(&self.code_text, needle) {
+                                return Some((self.current_file.clone(), ln));
                             }
                         }
-                        if target.is_none() {
-                            if let Some(root) = &self.open_project_root {
-                                for f in &self.files {
-                                    if f.to_lowercase().ends_with(".tex") && f != &self.current_file {
-                                        if let Ok(p) = safe_path(root, f) {
-                                            if let Ok(txt) = fs::read_to_string(p) {
-                                                if let Some((ln_idx, _)) = txt
-                                                    .lines()
-                                                    .enumerate()
-                                                    .find(|(_, l)| plain_latex_line(l).contains(&phrase))
-                                                {
-                                                    target = Some((f.clone(), ln_idx + 1));
-                                                    break;
-                                                }
+                        if let Some(root) = &self.open_project_root {
+                            for f in &self.files {
+                                if f.to_lowercase().ends_with(".tex") && f != &self.current_file {
+                                    if let Ok(p) = safe_path(root, f) {
+                                        if let Ok(txt) = fs::read_to_string(p) {
+                                            if let Some(ln) = find_in_text(&txt, needle) {
+                                                return Some((f.clone(), ln));
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                        None
+                    };
+
+                    if phrase.len() >= 4 {
+                        target = search_files(&phrase);
+                    }
+                    if target.is_none() && clicked_word.len() >= 3 {
+                        target = search_files(&clicked_word);
                     }
                 }
             }
@@ -1009,27 +1067,6 @@ impl TexCraftApp {
         });
         self.set_active_session_id(mode, id);
         self.chat_sessions.len() - 1
-    }
-
-    fn new_ai_session(&mut self, mode: AiTab) {
-        if self.chat_streaming {
-            return;
-        }
-        let cur_idx = self.ensure_active_session(mode);
-        if self.chat_sessions[cur_idx].messages.is_empty() {
-            return;
-        }
-        let id = self.next_session_id;
-        self.next_session_id += 1;
-        let title = if mode == AiTab::Edit { "New Edit Session" } else { "New Chat" };
-        self.chat_sessions.push(ChatSession {
-            id,
-            title: title.into(),
-            mode,
-            messages: vec![],
-        });
-        self.set_active_session_id(mode, id);
-        self.persist_chat_sessions();
     }
 
     fn delete_ai_session(&mut self, id: u64) {
@@ -1256,32 +1293,35 @@ impl TexCraftApp {
 
         let (_, provider, model) = self.models[self.selected_model_idx].clone();
         let msg_slice = &self.chat_sessions[s_idx].messages[..assistant_msg_idx];
+        let recent_cutoff = msg_slice
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == "assistant")
+            .rev()
+            .nth(1)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
         let mut msgs_json: Vec<Value> = msg_slice
             .iter()
             .enumerate()
             .map(|(i, m)| {
                 let is_latest_user = i + 1 == msg_slice.len();
                 let mut content = m.text.clone();
-                if m.role == "assistant" && !is_latest_user && (content.len() > 3500 || !m.changes.is_empty()) {
-                    let clean = strip_edit_blocks_for_display(&content);
-                    let mut summary = if clean.is_empty() { "Applied code edits.".to_string() } else { clean };
-                    if !m.changes.is_empty() {
-                        let list: Vec<String> = m
-                            .changes
-                            .iter()
-                            .map(|c| {
-                                let st = match &c.status {
-                                    ChangeStatus::Applied => "Applied",
-                                    ChangeStatus::Pending => "Pending",
-                                    ChangeStatus::Reverted => "Reverted",
-                                    ChangeStatus::Failed(_) => "Failed",
-                                };
-                                format!("{} ({st})", c.file)
-                            })
-                            .collect();
-                        summary.push_str(&format!("\n[Files: {}]", list.join(", ")));
+                if m.role == "assistant" && !is_latest_user {
+                    // Scrub legacy "[Files: ...]" annotations so the model never imitates them without XML blocks.
+                    let scrubbed: Vec<&str> = content
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with("[Files:"))
+                        .collect();
+                    content = scrubbed.join("\n").trim().to_string();
+                    if i < recent_cutoff || content.len() > 8000 {
+                        let clean = strip_edit_blocks_for_display(&content);
+                        content = if clean.is_empty() {
+                            "Applied earlier file edits.".to_string()
+                        } else {
+                            clean
+                        };
                     }
-                    content = summary;
                 }
                 json!({"role": m.role, "text": content})
             })
@@ -1339,6 +1379,12 @@ impl TexCraftApp {
             if !ctx_prefix.is_empty() {
                 let hdr = if mode == AiTab::Edit { "User Request:" } else { "User Question:" };
                 last["text"] = json!(format!("{ctx_prefix}{hdr}\n{q}"));
+            }
+            if mode == AiTab::Edit {
+                let prev = last["text"].as_str().unwrap_or(&q).to_string();
+                last["text"] = json!(format!(
+                    "{prev}\n\n[Output actual <replace file=\"...\"><find>...</find><with>...</with></replace> or <edit file=\"...\">...</edit> XML blocks for any file edits. Do not write \"[Files: ...]\" without XML blocks.]"
+                ));
             }
         }
 
@@ -1409,10 +1455,71 @@ impl TexCraftApp {
             return;
         };
         let reply_text = self.chat_sessions[s_idx].messages[msg_idx].text.clone();
-        let actions = parse_ai_actions(&reply_text);
+        let mut actions = parse_ai_actions(&reply_text);
         if actions.is_empty() {
+            let user_prompt = msg_idx
+                .checked_sub(1)
+                .and_then(|ui_idx| self.chat_sessions[s_idx].messages.get(ui_idx))
+                .filter(|m| m.role == "user")
+                .map(|m| m.text.as_str())
+                .unwrap_or("");
+            let can_retry = self
+                .agent_run
+                .as_ref()
+                .is_some_and(|r| r.session_id == session_id && r.assistant_msg_idx == msg_idx && r.auto_apply && r.debug_pass == 0);
+            let should_retry = can_retry
+                && (reply_text.contains("[Files:")
+                    || reply_text.contains("```")
+                    || !user_prompt.trim().ends_with('?'));
+            if should_retry {
+                self.set_status("AI omitted edit XML blocks — requesting exact file patch", false);
+                self.send_ai_turn(
+                    ctx,
+                    AiTab::Edit,
+                    "Your previous reply contained no <replace file=\"...\"> or <edit file=\"...\"> XML blocks, so NO files were changed. Emit the exact <replace file=\"...\"><find>...</find><with>...</with></replace> or <edit file=\"...\">...</edit> XML block now to perform the edit.".into(),
+                    true,
+                    1,
+                );
+                return;
+            }
+            if self.chat_sessions[s_idx].mode == AiTab::Edit {
+                self.set_status("AI replied without edit blocks — no files were changed", false);
+            }
             self.agent_run = None;
             return;
+        }
+
+        // Resolve relative / basename paths against project files
+        let root = self.open_project_root.clone();
+        for act in &mut actions {
+            let direct_exists = self.current_file == act.file
+                || root
+                    .as_ref()
+                    .is_some_and(|r| safe_path(r, &act.file).is_ok_and(|p| p.is_file()));
+            if !direct_exists {
+                let needle = act.file.to_lowercase();
+                if let Some(exact) = self.files.iter().find(|f| f.eq_ignore_ascii_case(&act.file)) {
+                    act.file = exact.clone();
+                } else {
+                    let suffix_matches: Vec<&String> = self
+                        .files
+                        .iter()
+                        .filter(|f| f.to_lowercase().ends_with(&format!("/{needle}")))
+                        .collect();
+                    if suffix_matches.len() == 1 {
+                        act.file = suffix_matches[0].clone();
+                    } else if !needle.contains('/') {
+                        let base_matches: Vec<&String> = self
+                            .files
+                            .iter()
+                            .filter(|f| f.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case(&needle)))
+                            .collect();
+                        if base_matches.len() == 1 {
+                            act.file = base_matches[0].clone();
+                        }
+                    }
+                }
+            }
         }
 
         // Group sequential actions per file in first-seen order
@@ -1424,8 +1531,6 @@ impl TexCraftApp {
             }
             grouped.entry(act.file.clone()).or_default().push(act);
         }
-
-        let root = self.open_project_root.clone();
         let mut changes: Vec<AppliedFileChange> = Vec::new();
         let mut patch_errs: Vec<String> = Vec::new();
 
@@ -1678,12 +1783,21 @@ impl TexCraftApp {
             .iter()
             .map(|e| json!({"file": e.file, "line": e.line, "msg": e.msg}))
             .collect();
+        let skip = self.compile_log.len().saturating_sub(3000);
+        let start = self
+            .compile_log
+            .char_indices()
+            .map(|(i, _)| i)
+            .find(|&i| i >= skip)
+            .unwrap_or(0);
+        let log_tail = &self.compile_log[start..];
         let body = json!({
             "provider": provider,
             "model": model,
             "text": self.code_text,
             "instruction": instruction,
             "errors": errors_json,
+            "log": log_tail,
         });
         self.ai_edit_busy = true;
         self.set_status("AI is editing...", false);
@@ -1700,7 +1814,11 @@ impl TexCraftApp {
 
     /// After a failed compile: if the user allowed it, let the AI fix the file with the first error and recompile.
     fn maybe_autofix(&mut self, ctx: &egui::Context) {
-        if !self.ai_autofix || self.ai_edit_busy || self.models.is_empty() || self.compile_errors.is_empty() {
+        if !self.ai_autofix
+            || self.ai_edit_busy
+            || self.models.is_empty()
+            || (self.compile_errors.is_empty() && self.compile_log.trim().is_empty())
+        {
             return;
         }
         if self.autofix_attempts >= AUTOFIX_MAX {
@@ -1708,10 +1826,12 @@ impl TexCraftApp {
             return;
         }
         // Fix the file the first error is in (the AI edits one file at a time).
-        let file = self.compile_errors[0].file.clone();
-        if !file.is_empty() && !self.current_file.ends_with(&file) {
-            if let Some(m) = self.files.iter().find(|f| f.ends_with(&file)).cloned() {
-                self.open_file(ctx, &m);
+        if let Some(first) = self.compile_errors.first() {
+            let file = first.file.clone();
+            if !file.is_empty() && !self.current_file.ends_with(&file) {
+                if let Some(m) = self.files.iter().find(|f| f.ends_with(&file)).cloned() {
+                    self.open_file(ctx, &m);
+                }
             }
         }
         self.autofix_attempts += 1;
@@ -1757,6 +1877,7 @@ impl TexCraftApp {
             format!("Request: {prompt}\n\n<before>\n{before}\n</before>\n<selection>\n{sel}\n</selection>\n<after>\n{after}\n</after>")
         };
         let body = json!({
+            "mode": "write",
             "provider": provider,
             "model": model,
             "system": WRITE_SYSTEM,
@@ -1828,6 +1949,12 @@ impl TexCraftApp {
                 BgResult::Compiled { ok, pdf, log, errors, ms } => {
                     self.compiling = false;
                     self.has_compiled = true;
+                    if ok {
+                        self.last_compiled_hash = self.pending_compile_hash.take();
+                    } else {
+                        self.pending_compile_hash = None;
+                        self.last_compiled_hash = None;
+                    }
                     self.compile_log = log;
                     self.compile_errors = errors;
                     self.refresh_project_files();
@@ -1863,7 +1990,7 @@ impl TexCraftApp {
                                 {
                                     msg.compile_status = Some(TurnCompileStatus::Failed { errors: err_len });
                                 }
-                                if run.auto_debug && run.debug_pass < run.max_debug_passes && err_len > 0 {
+                                if run.auto_debug && run.debug_pass < run.max_debug_passes && (err_len > 0 || !self.compile_log.trim().is_empty()) {
                                     self.send_ai_turn(
                                         ctx,
                                         AiTab::Edit,
@@ -1914,10 +2041,26 @@ impl TexCraftApp {
                     self.ai_edit_busy = false;
                     match res {
                         Ok(new_text) => {
-                            let cleaned = strip_fences(&new_text);
+                            let mut cleaned = strip_fences(&new_text);
+                            let actions = parse_ai_actions(&cleaned);
+                            if !actions.is_empty() {
+                                let mut patched = self.code_text.clone();
+                                let mut applied_ok = false;
+                                for act in actions {
+                                    if let Ok(next) = apply_ai_action_to_text(Some(&patched), &act) {
+                                        patched = next;
+                                        applied_ok = true;
+                                    }
+                                }
+                                if applied_ok {
+                                    cleaned = patched;
+                                }
+                            }
                             let auto = std::mem::take(&mut self.autofix_pending);
-                            // Auto-apply only fixes that keep most of the file; anything drastic goes to review.
-                            if auto && cleaned.trim().len() * 2 >= self.code_text.trim().len() {
+                            if auto && cleaned == self.code_text {
+                                self.set_status("AI auto-fix returned no changes", true);
+                            } else if auto && cleaned.trim().len() * 2 >= self.code_text.trim().len() {
+                                // Auto-apply only fixes that keep most of the file; anything drastic goes to review.
                                 self.push_undo();
                                 self.code_text = cleaned;
                                 self.save_current_file();
@@ -2284,6 +2427,7 @@ impl eframe::App for TexCraftApp {
                 self.set_status("Saved", false);
             }
             if hit(M::COMMAND, Key::Enter) {
+                self.autofix_attempts = 0;
                 self.trigger_compile();
             }
             // Shift/Alt variants first: consume_key(COMMAND, k) also matches Ctrl+Shift+k.
@@ -2339,20 +2483,14 @@ impl eframe::App for TexCraftApp {
                 toggle_comment(&mut self.code_text, self.cursor_range);
                 self.last_edit_time = Some(Instant::now());
             }
-            if let Some((pidx, a, b)) = self.pdf_sel {
+            if self.pdf_sel.is_some() {
                 let copy_pdf = !ctx.egui_wants_keyboard_input()
                     && ctx.input(|i| {
                         i.events.iter().any(|e| matches!(e, egui::Event::Copy))
                             || (i.modifiers.command && i.key_pressed(Key::C))
                     });
                 if copy_pdf {
-                    if let Some(page) = self.pdf_pages.get(pidx) {
-                        let txt = extract_selected_pdf_text(&page.chars, a, b);
-                        if !txt.is_empty() {
-                            ctx.copy_text(txt);
-                            self.set_status("Copied PDF text", false);
-                        }
-                    }
+                    self.copy_selected_pdf_text(&ctx);
                 }
             }
         }
@@ -2448,10 +2586,7 @@ impl TexCraftApp {
                 }
                 let r = if active_home { r.on_hover_text("Projects Home") } else { r };
                 if r.clicked() && active_home {
-                    self.save_current_file();
-                    self.open_project = None;
-                    self.open_project_root = None;
-                    self.projects = list_projects();
+                    self.close_project();
                 }
             }
             ui.add_space(2.0);
@@ -2461,10 +2596,7 @@ impl TexCraftApp {
             top_menu_button(ui, pal, "File", |ui| {
                     if self.open_project.is_some() {
                         if ui.button("Projects Home").clicked() {
-                            self.save_current_file();
-                            self.open_project = None;
-                            self.open_project_root = None;
-                            self.projects = list_projects();
+                            self.close_project();
                             ui.close();
                         }
                         if ui.button("New file...").clicked() {
@@ -2478,20 +2610,7 @@ impl TexCraftApp {
                             ui.close();
                         }
                         if ui.button("Upload file...").clicked() {
-                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                                if let Some(root) = self.open_project_root.clone() {
-                                    for p in paths {
-                                        if let Ok(bytes) = fs::read(&p) {
-                                            let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                                            match save_asset(&root, &fname, &bytes) {
-                                                Ok(rel) => self.set_status(format!("Uploaded {rel}"), false),
-                                                Err(e) => self.set_status(e, true),
-                                            }
-                                        }
-                                    }
-                                    self.refresh_project_files();
-                                }
-                            }
+                            self.upload_project_files();
                             ui.close();
                         }
                         if ui.button("Save  (Ctrl+S)").clicked() {
@@ -2882,6 +3001,7 @@ impl TexCraftApp {
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8));
                     if ui.add_enabled(!self.compiling, recompile_btn).on_hover_text("Ctrl+Enter").clicked() {
+                        self.autofix_attempts = 0;
                         self.trigger_compile();
                     }
                     // Redesigned Apple-Intelligence-style AI button positioned right next to Recompile
@@ -3131,6 +3251,7 @@ impl TexCraftApp {
         let prefs_id = egui::Id::unique("home_view_prefs");
         let (mut tiles, mut sort_key, mut asc): (bool, u8, bool) =
             ui.data_mut(|d| *d.get_persisted_mut_or(prefs_id, (false, SORT_DATE, false)));
+        let (orig_tiles, orig_sort_key, orig_asc) = (tiles, sort_key, asc);
         let mut to_open: Option<String> = None;
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
             ui.memory_mut(|m| m.request_focus(egui::Id::unique(("search_box", HOME_SEARCH_HINT))));
@@ -3345,7 +3466,9 @@ impl TexCraftApp {
             }
         });
 
-        ui.data_mut(|d| d.insert_persisted(prefs_id, (tiles, sort_key, asc)));
+        if (tiles, sort_key, asc) != (orig_tiles, orig_sort_key, orig_asc) {
+            ui.data_mut(|d| d.insert_persisted(prefs_id, (tiles, sort_key, asc)));
+        }
         if let Some(n) = to_open {
             self.open_project_by_name(ctx, &n);
         }
@@ -3488,6 +3611,12 @@ impl TexCraftApp {
     }
 
     fn ui_workspace(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
+        let win_w = ctx.content_rect().width().max(640.0);
+        let max_files_w = (win_w * 0.30).clamp(150.0, 340.0);
+        let max_ai_w = (win_w * 0.42).clamp(240.0, 480.0);
+        self.files_panel_w = self.files_panel_w.clamp(150.0, max_files_w);
+        self.ai_panel_w = self.ai_panel_w.clamp(220.0, max_ai_w);
+
         // Left Sidebar: File Tree & PDF History (Apple-style smooth ease-out drawer)
         let files_t = apple_anim(ctx, "anim_files_drawer", self.show_files_drawer, 0.22);
         if files_t > 0.01 {
@@ -3495,17 +3624,18 @@ impl TexCraftApp {
             let mut panel = egui::Panel::left("files_panel")
                 .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }));
             panel = if files_t >= 0.99 {
-                panel.resizable(true).default_size(self.files_panel_w).size_range(150.0..=360.0)
+                panel.resizable(true).default_size(self.files_panel_w).size_range(150.0..=max_files_w)
             } else {
                 panel.resizable(false).exact_size(cur_w)
             };
             let resp = panel.show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
                 if files_t > 0.25 {
                     self.ui_file_tree(ui, ctx, pal);
                 }
             });
             if files_t >= 0.99 {
-                self.files_panel_w = resp.response.rect.width().clamp(150.0, 360.0);
+                self.files_panel_w = resp.response.rect.width().clamp(150.0, max_files_w);
             }
         }
 
@@ -3514,19 +3644,20 @@ impl TexCraftApp {
         if ai_t > 0.01 {
             let cur_w = (self.ai_panel_w * ai_t).max(1.0);
             let mut panel = egui::Panel::right("ai_panel")
-                .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }));
+                .frame(pal.glass_panel_frame(Margin { left: 10, right: 8, top: 10, bottom: 6 }));
             panel = if ai_t >= 0.99 {
-                panel.resizable(true).default_size(self.ai_panel_w).size_range(220.0..=520.0)
+                panel.resizable(true).default_size(self.ai_panel_w).size_range(220.0..=max_ai_w)
             } else {
                 panel.resizable(false).exact_size(cur_w)
             };
             let resp = panel.show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
                 if ai_t > 0.25 {
                     self.ui_ai_panel(ui, ctx, pal);
                 }
             });
             if ai_t >= 0.99 {
-                self.ai_panel_w = resp.response.rect.width().clamp(220.0, 520.0);
+                self.ai_panel_w = resp.response.rect.width().clamp(220.0, max_ai_w);
             }
         }
 
@@ -3576,27 +3707,49 @@ impl TexCraftApp {
             });
     }
 
+    fn close_project(&mut self) {
+        self.save_current_file();
+        self.open_project = None;
+        self.open_project_root = None;
+        self.galley_cache = None;
+        self.projects = list_projects();
+    }
+
+    fn upload_project_files(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+            if let Some(root) = self.open_project_root.clone() {
+                for p in paths {
+                    if let Ok(bytes) = fs::read(&p) {
+                        let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                        match save_asset(&root, &fname, &bytes) {
+                            Ok(rel) => self.set_status(format!("Uploaded {rel}"), false),
+                            Err(e) => self.set_status(e, true),
+                        }
+                    }
+                }
+                self.refresh_project_files();
+            }
+        }
+    }
+
+    fn copy_selected_pdf_text(&mut self, ctx: &egui::Context) {
+        if let Some((pidx, a, b)) = self.pdf_sel {
+            if let Some(page) = self.pdf_pages.get(pidx) {
+                let txt = extract_selected_pdf_text(&page.chars, a, b);
+                if !txt.is_empty() {
+                    ctx.copy_text(txt);
+                    self.set_status("Copied PDF text", false);
+                }
+            }
+        }
+    }
+
     fn ui_file_tree(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("FILES").strong().size(12.0).color(pal.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("Upload").on_hover_text("Upload image or .tex/.bib file").clicked() {
-                    if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                        if let Some(root) = self.open_project_root.clone() {
-                            for p in paths {
-                                if let Ok(bytes) = fs::read(&p) {
-                                    let fname = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                                    match save_asset(&root, &fname, &bytes) {
-                                        Ok(rel) => {
-                                            self.set_status(format!("Uploaded {rel}"), false);
-                                        }
-                                        Err(e) => self.set_status(e, true),
-                                    }
-                                }
-                            }
-                            self.refresh_project_files();
-                        }
-                    }
+                    self.upload_project_files();
                 }
                 if ui.small_button("+ File").clicked() {
                     self.new_file_name.clear();
@@ -3633,6 +3786,7 @@ impl TexCraftApp {
                     let lbl_resp = ui.selectable_label(false, RichText::new(dir).strong().size(13.0).color(pal.text));
                     chev_resp.clicked() || lbl_resp.clicked()
                 });
+                let folder_rect = resp.response.rect;
                 if resp.inner {
                     if collapsed {
                         self.collapsed_dirs.remove(dir);
@@ -3641,12 +3795,32 @@ impl TexCraftApp {
                     }
                 }
                 if !collapsed {
+                    let mut child_rows: Vec<(f32, f32, bool)> = Vec::new();
                     ui.indent(dir, |ui| {
                         for f in items {
                             let short = f.strip_prefix(&format!("{dir}/")).unwrap_or(f);
-                            self.render_file_row(ui, pal, f, short, &mut row_req);
+                            let row_rect = self.render_file_row(ui, pal, f, short, &mut row_req);
+                            child_rows.push((row_rect.center().y, row_rect.left(), self.current_file == *f));
                         }
                     });
+                    if !child_rows.is_empty() {
+                        let guide_x = folder_rect.left() + 8.0;
+                        let top_y = folder_rect.bottom();
+                        let last_y = child_rows.last().map(|r| r.0).unwrap_or(top_y);
+                        let p = ui.painter();
+                        let tree_stroke = Stroke::new(1.25, pal.muted.gamma_multiply(0.45));
+                        p.line_segment([egui::pos2(guide_x, top_y), egui::pos2(guide_x, last_y)], tree_stroke);
+                        for &(cy, child_left, _) in &child_rows {
+                            let branch_end = (child_left - 3.0).max(guide_x + 4.0);
+                            p.line_segment([egui::pos2(guide_x, cy), egui::pos2(branch_end, cy)], tree_stroke);
+                        }
+                        if let Some(&(active_y, child_left, _)) = child_rows.iter().find(|r| r.2) {
+                            let branch_end = (child_left - 3.0).max(guide_x + 4.0);
+                            let active_stroke = Stroke::new(1.6, pal.accent.gamma_multiply(0.8));
+                            p.line_segment([egui::pos2(guide_x, top_y), egui::pos2(guide_x, active_y)], active_stroke);
+                            p.line_segment([egui::pos2(guide_x, active_y), egui::pos2(branch_end, active_y)], active_stroke);
+                        }
+                    }
                 }
             }
 
@@ -3671,13 +3845,22 @@ impl TexCraftApp {
                         .sum();
                     ui.add_space(3.0);
                     ui.horizontal_wrapped(|ui| {
+                        let mut all_selected = self.selected_pdf_history.len() == self.pdf_history.len();
+                        if ui
+                            .checkbox(&mut all_selected, "All")
+                            .on_hover_text("Select or deselect all cached PDFs")
+                            .changed()
+                        {
+                            if all_selected {
+                                self.selected_pdf_history = self.pdf_history.iter().map(|(n, _, _)| n.clone()).collect();
+                            } else {
+                                self.selected_pdf_history.clear();
+                            }
+                        }
                         let del_lbl = format!("Delete ({} · {})", self.selected_pdf_history.len(), format_bytes(sel_bytes));
                         let del_btn = egui::Button::new(RichText::new(del_lbl).size(11.0).color(Color32::WHITE)).fill(pal.red);
                         if ui.add(del_btn).clicked() {
                             delete_batch = self.selected_pdf_history.iter().cloned().collect();
-                        }
-                        if ui.small_button("All").on_hover_text("Select all cached PDFs").clicked() {
-                            self.selected_pdf_history = self.pdf_history.iter().map(|(n, _, _)| n.clone()).collect();
                         }
                         if ui.small_button("Clear").on_hover_text("Clear selection").clicked() {
                             self.selected_pdf_history.clear();
@@ -3688,7 +3871,8 @@ impl TexCraftApp {
                 ui.add_space(4.0);
                 let hist_items = self.pdf_history.clone();
                 let select_mode = !self.selected_pdf_history.is_empty();
-                for (name, ts, size) in &hist_items {
+                for (idx, (name, ts, size)) in hist_items.iter().enumerate() {
+                    let serial = idx + 1;
                     let rel = format!(".history/{name}");
                     let is_active = self.current_pdf_rel.as_deref() == Some(&rel);
                     let is_selected = self.selected_pdf_history.contains(name);
@@ -3721,16 +3905,16 @@ impl TexCraftApp {
                                         ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
                                     }
                                     let short = strip_history_ts(name);
-                                    let lbl = format!("{short} ({})", format_rel_time(*ts));
+                                    let lbl = format!("#{serial} {short} ({})", format_rel_time(*ts));
                                     let tcol = if is_selected { pal.accent } else if is_active { pal.text } else { pal.muted };
                                     let inner = rect.shrink2(Vec2::new(5.0, 2.0));
                                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
                                     put_left(&mut child, inner, egui::Label::new(RichText::new(lbl).size(11.5).color(tcol)).truncate().selectable(false));
                                 }
                                 let hover = if select_mode {
-                                    format!("{name} · click to toggle selection · right-click for actions")
+                                    format!("#{serial} {name} · click to toggle selection · right-click for actions")
                                 } else {
-                                    format!("{name} · right-click to select or delete")
+                                    format!("#{serial} {name} · right-click to select, rename, or delete")
                                 };
                                 let resp = resp.on_hover_text(hover);
                                 if resp.clicked() {
@@ -3756,10 +3940,22 @@ impl TexCraftApp {
                                         } else {
                                             self.selected_pdf_history.insert(name.clone());
                                         }
+                                        ctx.request_repaint();
                                         ui.close();
                                     }
                                     if ui.button("Select All").clicked() {
                                         self.selected_pdf_history = hist_items.iter().map(|(n, _, _)| n.clone()).collect();
+                                        ctx.request_repaint();
+                                        ui.close();
+                                    }
+                                    if ui.button("Rename...").clicked() {
+                                        let short = strip_history_ts(name);
+                                        let stem = short
+                                            .strip_suffix(".pdf")
+                                            .or_else(|| short.strip_suffix(".PDF"))
+                                            .unwrap_or(short);
+                                        self.rename_history_target = Some(name.clone());
+                                        self.rename_history_input = stem.to_string();
                                         ui.close();
                                     }
                                     ui.separator();
@@ -3824,7 +4020,7 @@ impl TexCraftApp {
         }
     }
 
-    fn render_file_row(&self, ui: &mut Ui, pal: ThemePalette, full_rel: &str, label: &str, req: &mut Option<FileRowReq>) {
+    fn render_file_row(&self, ui: &mut Ui, pal: ThemePalette, full_rel: &str, label: &str, req: &mut Option<FileRowReq>) -> egui::Rect {
         let selected = self.current_file == full_rel;
         ui.horizontal(|ui| {
             paint_file_type_icon(ui, pal, full_rel);
@@ -3842,7 +4038,9 @@ impl TexCraftApp {
                     ui.close();
                 }
             });
-        });
+        })
+        .response
+        .rect
     }
 
     /// Wrap the selection (or insert at the cursor) like a Word formatting button: one undo step, cursor lands inside.
@@ -4329,16 +4527,24 @@ impl TexCraftApp {
                 return;
             }
 
-            let line_count = self.code_text.lines().count().max(1);
-            let mut err_lines_vec: Vec<usize> = self
-                .compile_errors
-                .iter()
-                .filter(|e| e.file.is_empty() || self.current_file.ends_with(&e.file))
-                .map(|e| e.line)
-                .collect();
-            err_lines_vec.sort_unstable();
-            err_lines_vec.dedup();
-            if line_count != self.gutter_cache_lines || err_lines_vec != self.gutter_cache_errs {
+            let text_hash = fnv1a_bytes(self.code_text.as_bytes());
+            let mut err_sig = fnv1a_bytes(self.current_file.as_bytes());
+            for e in &self.compile_errors {
+                if e.file.is_empty() || self.current_file.ends_with(&e.file) {
+                    err_sig ^= (e.line as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                    err_sig = err_sig.rotate_left(7);
+                }
+            }
+            if text_hash != self.gutter_cache_hash || err_sig != self.gutter_cache_err_sig || self.gutter_cache_lines == 0 {
+                let line_count = self.code_text.lines().count().max(1);
+                let mut err_lines_vec: Vec<usize> = self
+                    .compile_errors
+                    .iter()
+                    .filter(|e| e.file.is_empty() || self.current_file.ends_with(&e.file))
+                    .map(|e| e.line)
+                    .collect();
+                err_lines_vec.sort_unstable();
+                err_lines_vec.dedup();
                 self.gutter_cache_text.clear();
                 self.gutter_cache_text.reserve(line_count * 5);
                 for ln in 1..=line_count {
@@ -4349,14 +4555,11 @@ impl TexCraftApp {
                     }
                 }
                 self.gutter_cache_lines = line_count;
-                self.gutter_cache_errs = err_lines_vec;
+                self.gutter_cache_hash = text_hash;
+                self.gutter_cache_err_sig = err_sig;
             }
 
-            let mut code_sa = ScrollArea::vertical().id_salt("code_scroll").auto_shrink([false, false]);
-            if let Some(ln) = self.code_scroll_to_line.take() {
-                let target_y = ((ln.saturating_sub(1) as f32) * 18.0 - 140.0).max(0.0);
-                code_sa = code_sa.vertical_scroll_offset(target_y);
-            }
+            let code_sa = ScrollArea::vertical().id_salt("code_scroll").auto_shrink([false, false]);
             let mut jump_to_pdf_ln: Option<usize> = None;
             code_sa.show(ui, |ui| {
                 ui.horizontal_top(|ui| {
@@ -4371,10 +4574,23 @@ impl TexCraftApp {
                     );
                     ui.separator();
 
+                    let theme = self.theme;
+                    let galley_cache = &mut self.galley_cache;
                     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                        let mut job = highlight_latex(buf.as_str(), pal, 13.5);
+                        let s = buf.as_str();
+                        let h = fnv1a_bytes(s.as_bytes());
+                        let len = s.len();
+                        let wrap_bits = wrap_width.to_bits();
+                        if let Some((ch, clen, cw, ct, cg)) = galley_cache.as_ref() {
+                            if *ch == h && *clen == len && *cw == wrap_bits && *ct == theme {
+                                return Arc::clone(cg);
+                            }
+                        }
+                        let mut job = highlight_latex(s, pal, 13.5);
                         job.wrap.max_width = wrap_width;
-                        ui.fonts_mut(|f| f.layout_job(job))
+                        let galley = ui.fonts_mut(|f| f.layout_job(job));
+                        *galley_cache = Some((h, len, wrap_bits, theme, Arc::clone(&galley)));
+                        galley
                     };
 
                     let may_edit = ui.input(|i| {
@@ -4392,19 +4608,53 @@ impl TexCraftApp {
                         .layouter(&mut layouter)
                         .show(ui);
 
+                    let line_rect_of = |ln: usize| -> egui::Rect {
+                        let start_cidx = char_of_line(&self.code_text, ln);
+                        let next_ln = char_of_line(&self.code_text, ln + 1);
+                        let end_cidx = if next_ln > start_cidx { next_ln - 1 } else { start_cidx };
+                        let start_r = output.galley.pos_from_cursor(egui::text::CCursor::new(start_cidx));
+                        let end_r = output.galley.pos_from_cursor(egui::text::CCursor::new(end_cidx));
+                        let top_y = output.galley_pos.y + start_r.top();
+                        let bot_y = (output.galley_pos.y + end_r.bottom()).max(top_y + 18.0);
+                        egui::Rect::from_min_max(
+                            egui::pos2(output.response.rect.left() - 4.0, top_y - 1.0),
+                            egui::pos2(output.response.rect.left() + avail_w, bot_y + 1.0),
+                        )
+                    };
+
+                    if let Some(scroll_ln) = self.code_scroll_to_line.take() {
+                        let scroll_rect = line_rect_of(scroll_ln);
+                        ui.scroll_to_rect(scroll_rect.expand2(Vec2::new(0.0, 90.0)), Some(Align::Center));
+                    }
+
                     if let Some((fln, t0)) = self.code_flash_line {
                         let elapsed = t0.elapsed().as_secs_f32();
-                        if elapsed < 1.8 {
-                            let alpha = (1.0 - elapsed / 1.8).powi(2);
-                            let cidx = char_of_line(&self.code_text, fln);
-                            let row_r = output.galley.pos_from_cursor(egui::text::CCursor::new(cidx));
-                            let top_y = output.galley_pos.y + row_r.top();
-                            let h = row_r.height().max(18.0);
-                            let hi_rect = egui::Rect::from_min_size(
-                                egui::pos2(output.response.rect.left() - 2.0, top_y),
-                                Vec2::new(avail_w, h),
+                        if elapsed < 1.5 {
+                            let burst = if elapsed < 0.22 {
+                                1.0 - (elapsed / 0.22) * 0.28
+                            } else {
+                                (1.0 - ((elapsed - 0.22) / 1.28)).clamp(0.0, 1.0).powi(2) * 0.72
+                            };
+                            let hi_rect = line_rect_of(fln);
+                            let flash_col = if pal.is_dark {
+                                Color32::from_rgb(255, 204, 48)
+                            } else {
+                                Color32::from_rgb(245, 175, 0)
+                            };
+                            let fill_alpha = if pal.is_dark { 0.48 } else { 0.52 } * burst;
+                            let p = ui.painter();
+                            p.rect(
+                                hi_rect,
+                                CornerRadius::same(4),
+                                flash_col.gamma_multiply(fill_alpha),
+                                Stroke::new(1.5, flash_col.gamma_multiply(0.95 * burst)),
+                                egui::StrokeKind::Inside,
                             );
-                            ui.painter().rect_filled(hi_rect, CornerRadius::same(4), pal.accent.gamma_multiply(0.24 * alpha));
+                            let beacon = egui::Rect::from_min_max(
+                                hi_rect.left_top(),
+                                egui::pos2(hi_rect.left() + 3.5, hi_rect.bottom()),
+                            );
+                            p.rect_filled(beacon, CornerRadius::same(2), flash_col.gamma_multiply(burst));
                             ui.ctx().request_repaint();
                         } else {
                             self.code_flash_line = None;
@@ -4551,7 +4801,7 @@ impl TexCraftApp {
             // Preview header: right-to-left controls FIRST so long titles never overlap buttons
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
-                if let Some((img_name, _)) = self.preview_image.as_ref().map(|(n, _)| (n.clone(), ())) {
+                if let Some(img_name) = self.preview_image.as_ref().map(|(n, _)| n.clone()) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(6.0);
                         let close_btn = egui::Button::new(RichText::new("Close preview").size(12.0).color(pal.text))
@@ -4590,16 +4840,10 @@ impl TexCraftApp {
                             if pop_bar_button(ui, pal, "Download", 12.0, false, pal.text).on_hover_text("Download PDF").clicked() {
                                 self.download_current_pdf();
                             }
-                            if let Some((pidx, a, b)) = self.pdf_sel {
+                            if self.pdf_sel.is_some() {
                                 let copy_hdr = pop_bar_button(ui, pal, "Copy", 12.0, true, pal.accent).on_hover_text("Copy selected PDF text (Ctrl+C)");
                                 if copy_hdr.clicked() {
-                                    if let Some(page) = self.pdf_pages.get(pidx) {
-                                        let txt = extract_selected_pdf_text(&page.chars, a, b);
-                                        if !txt.is_empty() {
-                                            ctx.copy_text(txt);
-                                            self.set_status("Copied PDF text", false);
-                                        }
-                                    }
+                                    self.copy_selected_pdf_text(ctx);
                                 }
                             }
                         }
@@ -4736,16 +4980,29 @@ impl TexCraftApp {
                                             egui::Image::new((page.tex.id(), Vec2::new(disp_w, disp_h)))
                                                 .sense(Sense::click_and_drag()),
                                         );
-                                        if resp.hovered() && !page.chars.is_empty() {
+                                        let visible = ui.is_rect_visible(resp.rect);
+                                        if visible && resp.hovered() && !page.chars.is_empty() {
                                             if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                                                 let ptx = (pos.x - resp.rect.left()) / sx;
                                                 let pty = (pos.y - resp.rect.top()) / sy;
-                                                if page.chars.iter().any(|c| ptx >= c.x0 - 2.0 && ptx <= c.x1 + 2.0 && pty >= c.y0 - 2.0 && pty <= c.y1 + 2.0) {
+                                                if page
+                                                    .chars
+                                                    .iter()
+                                                    .take_while(|c| c.y0 <= pty + 24.0)
+                                                    .any(|c| ptx >= c.x0 - 2.0 && ptx <= c.x1 + 2.0 && pty >= c.y0 - 2.0 && pty <= c.y1 + 2.0)
+                                                {
                                                     ctx.set_cursor_icon(egui::CursorIcon::Text);
                                                 }
                                             }
                                         }
-                                        if resp.drag_started() {
+                                        if resp.double_clicked() {
+                                            new_sel = None;
+                                            if let Some(pos) = resp.interact_pointer_pos() {
+                                                let ptx = (pos.x - resp.rect.left()) / sx;
+                                                let pty = (pos.y - resp.rect.top()) / sy;
+                                                sync_req = Some((idx, ptx, pty));
+                                            }
+                                        } else if resp.drag_started() {
                                             if let Some(pos) = resp.interact_pointer_pos() {
                                                 let ptx = (pos.x - resp.rect.left()) / sx;
                                                 let pty = (pos.y - resp.rect.top()) / sy;
@@ -4765,64 +5022,60 @@ impl TexCraftApp {
                                                     new_sel = Some((idx, anchor, cidx));
                                                 }
                                             }
-                                        } else if resp.double_clicked() {
-                                            if let Some(pos) = resp.interact_pointer_pos() {
-                                                let ptx = (pos.x - resp.rect.left()) / sx;
-                                                let pty = (pos.y - resp.rect.top()) / sy;
-                                                sync_req = Some((idx, ptx, pty));
-                                            }
                                         } else if resp.clicked() {
                                             new_sel = None;
                                         }
 
                                         // Paint selection highlights
-                                        if let Some((sel_p, a, b)) = new_sel {
-                                            if sel_p == idx && !page.chars.is_empty() {
-                                                let lo = a.min(b).min(page.chars.len() - 1);
-                                                let hi = a.max(b).min(page.chars.len() - 1);
-                                                let sel_col = Color32::from_rgba_unmultiplied(64, 156, 255, 82);
-                                                let painter = ui.painter().with_clip_rect(resp.rect);
-                                                let mut cur_rect: Option<egui::Rect> = None;
-                                                for ch in &page.chars[lo..=hi] {
-                                                    let r = egui::Rect::from_min_max(
-                                                        egui::pos2(resp.rect.left() + ch.x0 * sx, resp.rect.top() + ch.y0 * sy),
-                                                        egui::pos2(resp.rect.left() + ch.x1 * sx, resp.rect.top() + ch.y1 * sy),
-                                                    );
-                                                    cur_rect = match cur_rect {
-                                                        Some(cr) if (cr.center().y - r.center().y).abs() <= cr.height().max(8.0) * 0.65 => Some(cr.union(r)),
-                                                        Some(cr) => {
-                                                            painter.rect_filled(cr, CornerRadius::same(2), sel_col);
-                                                            Some(r)
-                                                        }
-                                                        None => Some(r),
-                                                    };
-                                                }
-                                                if let Some(cr) = cur_rect {
-                                                    painter.rect_filled(cr, CornerRadius::same(2), sel_col);
+                                        if visible {
+                                            if let Some((sel_p, a, b)) = new_sel {
+                                                if sel_p == idx && !page.chars.is_empty() {
+                                                    let lo = a.min(b).min(page.chars.len() - 1);
+                                                    let hi = a.max(b).min(page.chars.len() - 1);
+                                                    let sel_col = Color32::from_rgba_unmultiplied(64, 156, 255, 82);
+                                                    let painter = ui.painter().with_clip_rect(resp.rect);
+                                                    let mut cur_rect: Option<egui::Rect> = None;
+                                                    for ch in &page.chars[lo..=hi] {
+                                                        let r = egui::Rect::from_min_max(
+                                                            egui::pos2(resp.rect.left() + ch.x0 * sx, resp.rect.top() + ch.y0 * sy),
+                                                            egui::pos2(resp.rect.left() + ch.x1 * sx, resp.rect.top() + ch.y1 * sy),
+                                                        );
+                                                        cur_rect = match cur_rect {
+                                                            Some(cr) if (cr.center().y - r.center().y).abs() <= cr.height().max(8.0) * 0.65 => Some(cr.union(r)),
+                                                            Some(cr) => {
+                                                                painter.rect_filled(cr, CornerRadius::same(2), sel_col);
+                                                                Some(r)
+                                                            }
+                                                            None => Some(r),
+                                                        };
+                                                    }
+                                                    if let Some(cr) = cur_rect {
+                                                        painter.rect_filled(cr, CornerRadius::same(2), sel_col);
+                                                    }
                                                 }
                                             }
-                                        }
 
-                                        // Paint fading SyncTeX jump spotlight highlight
-                                        if let Some((fp, fx, fy, fw, fh, t0)) = pdf_flash_snap {
-                                            if fp == idx {
-                                                let elapsed = t0.elapsed().as_secs_f32();
-                                                if elapsed < 1.8 {
-                                                    let alpha = (1.0 - elapsed / 1.8).powi(2);
-                                                    let flash_rect = egui::Rect::from_min_size(
-                                                        egui::pos2(resp.rect.left() + fx * sx - 3.0, resp.rect.top() + fy * sy - 2.0),
-                                                        Vec2::new((fw * sx + 6.0).min(disp_w), fh * sy + 4.0),
-                                                    );
-                                                    ui.painter().with_clip_rect(resp.rect).rect(
-                                                        flash_rect,
-                                                        CornerRadius::same(4),
-                                                        pal.amber.gamma_multiply(0.32 * alpha),
-                                                        Stroke::new(1.5, pal.amber.gamma_multiply(0.85 * alpha)),
-                                                        egui::StrokeKind::Inside,
-                                                    );
-                                                    ctx.request_repaint();
-                                                } else {
-                                                    clear_pdf_flash = true;
+                                            // Paint fading SyncTeX jump spotlight highlight
+                                            if let Some((fp, fx, fy, fw, fh, t0)) = pdf_flash_snap {
+                                                if fp == idx {
+                                                    let elapsed = t0.elapsed().as_secs_f32();
+                                                    if elapsed < 1.8 {
+                                                        let alpha = (1.0 - elapsed / 1.8).powi(2);
+                                                        let flash_rect = egui::Rect::from_min_size(
+                                                            egui::pos2(resp.rect.left() + fx * sx - 3.0, resp.rect.top() + fy * sy - 2.0),
+                                                            Vec2::new((fw * sx + 6.0).min(disp_w), fh * sy + 4.0),
+                                                        );
+                                                        ui.painter().with_clip_rect(resp.rect).rect(
+                                                            flash_rect,
+                                                            CornerRadius::same(4),
+                                                            pal.amber.gamma_multiply(0.32 * alpha),
+                                                            Stroke::new(1.5, pal.amber.gamma_multiply(0.85 * alpha)),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        ctx.request_repaint();
+                                                    } else {
+                                                        clear_pdf_flash = true;
+                                                    }
                                                 }
                                             }
                                         }
@@ -4938,6 +5191,9 @@ impl TexCraftApp {
             SendFollowup(String),
         }
 
+        let panel_w = ui.available_width().max(180.0);
+        ui.set_max_width(panel_w);
+
         let err_count = self.compile_errors.len();
         ui.horizontal(|ui| {
             if ui.selectable_label(self.ai_tab == AiTab::Chat, "Chat").clicked() {
@@ -4960,13 +5216,6 @@ impl TexCraftApp {
                 if ui.small_button("×").on_hover_text("Close AI panel").clicked() {
                     self.show_ai_drawer = false;
                 }
-                if ui
-                    .add_enabled(!self.chat_streaming, egui::Button::new("+ New").small())
-                    .on_hover_text("Start a new conversation session")
-                    .clicked()
-                {
-                    self.new_ai_session(self.ai_tab);
-                }
             });
         });
         ui.separator();
@@ -4975,43 +5224,47 @@ impl TexCraftApp {
         let active_s_idx = self.ensure_active_session(tab);
         let active_sid = self.chat_sessions[active_s_idx].id;
 
-        // Session switcher bar
+        // Session switcher bar (only shown when multiple past sessions exist)
         let matching_sessions: Vec<(u64, String, usize)> = self
             .chat_sessions
             .iter()
             .filter(|s| s.mode == tab)
             .map(|s| (s.id, s.title.clone(), s.messages.len()))
             .collect();
-        ui.horizontal(|ui| {
-            let cur_title = matching_sessions
-                .iter()
-                .find(|(id, _, _)| *id == active_sid)
-                .map(|(_, t, cnt)| {
-                    if *cnt > 0 { format!("{t} ({cnt})") } else { t.clone() }
-                })
-                .unwrap_or_else(|| "Session".into());
-            let show_del = matching_sessions.len() > 1 && !(self.chat_streaming && self.streaming_session_id == Some(active_sid));
-            let combo_w = (ui.available_width() - if show_del { 32.0 } else { 4.0 }).max(100.0);
-            egui::ComboBox::from_id_salt(("ai_session_picker", tab))
-                .selected_text(cur_title)
-                .width(combo_w)
-                .show_ui(ui, |ui| {
-                    for (sid, title, cnt) in &matching_sessions {
-                        let lbl = if *cnt > 0 { format!("{title} ({cnt})") } else { title.clone() };
-                        if ui.selectable_label(*sid == active_sid, lbl).clicked() {
-                            self.set_active_session_id(tab, *sid);
+        if matching_sessions.len() > 1 {
+            ui.horizontal(|ui| {
+                let cur_title = matching_sessions
+                    .iter()
+                    .find(|(id, _, _)| *id == active_sid)
+                    .map(|(_, t, cnt)| {
+                        if *cnt > 0 { format!("{t} ({cnt})") } else { t.clone() }
+                    })
+                    .unwrap_or_else(|| "Session".into());
+                let show_del = !(self.chat_streaming && self.streaming_session_id == Some(active_sid));
+                let del_reserve = if show_del { 52.0 } else { 12.0 };
+                let combo_w = (panel_w - del_reserve).max(80.0);
+                egui::ComboBox::from_id_salt(("ai_session_picker", tab))
+                    .selected_text(cur_title)
+                    .width(combo_w)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for (sid, title, cnt) in &matching_sessions {
+                            let lbl = if *cnt > 0 { format!("{title} ({cnt})") } else { title.clone() };
+                            if ui.selectable_label(*sid == active_sid, lbl).clicked() {
+                                self.set_active_session_id(tab, *sid);
+                            }
                         }
-                    }
-                });
-            if show_del
-                && ui
-                    .small_button("Del")
-                    .on_hover_text("Delete current session")
-                    .clicked()
-            {
-                self.delete_ai_session(active_sid);
-            }
-        });
+                    });
+                if show_del
+                    && ui
+                        .small_button("Del")
+                        .on_hover_text("Delete current session")
+                        .clicked()
+                {
+                    self.delete_ai_session(active_sid);
+                }
+            });
+        }
 
         // Model picker
         ui.horizontal(|ui| {
@@ -5024,7 +5277,8 @@ impl TexCraftApp {
                 let cur_label = self.models[self.selected_model_idx].0.clone();
                 egui::ComboBox::from_id_salt("ai_model_picker")
                     .selected_text(cur_label)
-                    .width((ui.available_width() - 4.0).max(100.0))
+                    .width((panel_w - 12.0).max(80.0))
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for (idx, (lbl, _, _)) in self.models.iter().enumerate() {
                             if ui.selectable_label(self.selected_model_idx == idx, lbl).clicked() {
@@ -5069,6 +5323,7 @@ impl TexCraftApp {
             .frame(Frame::NONE)
             .show_separator_line(false)
             .show(ui, |ui| {
+                ui.set_max_width(panel_w);
                 ui.separator();
                 if tab == AiTab::Edit && !busy {
                     ui.horizontal_wrapped(|ui| {
@@ -5112,7 +5367,7 @@ impl TexCraftApp {
                         .id_source(("ai_input_box", tab))
                         .hint_text(hint)
                         .desired_rows(3)
-                        .desired_width(ui.available_width()),
+                        .desired_width((ui.available_width() - 6.0).max(80.0)),
                 );
                 let enter_send = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                 let mut send_clicked = false;
@@ -5182,9 +5437,12 @@ impl TexCraftApp {
 
         ScrollArea::vertical()
             .id_salt(("ai_chat_scroll", tab, active_sid))
+            .max_width(panel_w)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
+                let inner_w = (ui.available_width() - 6.0).max(120.0);
+                ui.set_max_width(inner_w);
                 let messages = &self.chat_sessions[active_s_idx].messages;
                 if messages.is_empty() {
                     ui.add_space(4.0);
@@ -5193,7 +5451,7 @@ impl TexCraftApp {
                     } else {
                         "Ask about your paper, structure, math equations, citations, or project chapters."
                     };
-                    ui.label(RichText::new(intro).size(12.2).color(pal.muted));
+                    ui.add(egui::Label::new(RichText::new(intro).size(12.2).color(pal.muted)).wrap());
                     ui.add_space(8.0);
                     if !busy {
                         let starters: &[(&str, &str)] = if tab == AiTab::Edit {
@@ -5209,7 +5467,8 @@ impl TexCraftApp {
                             ]
                         };
                         for (lbl, prompt) in starters {
-                            if ui.button(RichText::new(format!("-> {lbl}")).size(12.0).color(pal.accent)).clicked() {
+                            let btn = egui::Button::new(RichText::new(format!("-> {lbl}")).size(12.0).color(pal.accent)).wrap();
+                            if ui.add(btn).clicked() {
                                 actions.push(AiPanelAction::SendFollowup((*prompt).to_string()));
                             }
                             ui.add_space(3.0);
@@ -5229,7 +5488,7 @@ impl TexCraftApp {
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width() - 4.0);
+                            ui.set_width((ui.available_width() - 2.0).max(80.0));
                             ui.horizontal_wrapped(|ui| {
                                 let (sender_lbl, sender_col) = if is_user {
                                     if msg.is_auto { ("Auto-Debug", pal.amber) } else { ("You", pal.accent) }
@@ -5270,7 +5529,11 @@ impl TexCraftApp {
                                 });
                             }
 
-                            let display_txt = strip_edit_blocks_for_display(&msg.text);
+                            let display_txt: std::borrow::Cow<'_, str> = if msg.text.contains("<replace ") || msg.text.contains("<edit ") {
+                                std::borrow::Cow::Owned(strip_edit_blocks_for_display(&msg.text))
+                            } else {
+                                std::borrow::Cow::Borrowed(msg.text.trim())
+                            };
                             if !display_txt.is_empty() {
                                 render_chat_markdown(ui, &display_txt, pal);
                             }
@@ -5285,7 +5548,7 @@ impl TexCraftApp {
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::same(7))
                                         .show(ui, |ui| {
-                                            ui.set_min_width(ui.available_width() - 4.0);
+                                            ui.set_width((ui.available_width() - 2.0).max(80.0));
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.label(RichText::new(&chg.file).strong().size(12.0).color(pal.text));
                                                 ui.label(RichText::new(&chg.mode_label).size(10.5).color(pal.muted));
@@ -5887,6 +6150,51 @@ impl TexCraftApp {
                         }
                         if ui.button("Cancel").clicked() {
                             self.rename_file_target = None;
+                        }
+                    });
+                });
+        }
+
+        // Rename PDF History Dialog
+        if let Some(target) = self.rename_history_target.clone() {
+            egui::Window::new("Rename PDF History")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new("Name (.pdf added automatically):").size(12.0).color(pal.muted));
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut self.rename_history_input)
+                            .hint_text("e.g., Draft v2")
+                            .desired_width(260.0),
+                    );
+                    let enter = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.rename_history_target = None;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Rename").clicked() || enter {
+                            if let Some(root) = self.open_project_root.clone() {
+                                match rename_history_file(&root, &target, &self.rename_history_input) {
+                                    Ok(new_name) => {
+                                        let old_rel = format!(".history/{target}");
+                                        if self.current_pdf_rel.as_deref() == Some(&old_rel) {
+                                            self.current_pdf_rel = Some(format!(".history/{new_name}"));
+                                        }
+                                        if self.selected_pdf_history.remove(&target) {
+                                            self.selected_pdf_history.insert(new_name.clone());
+                                        }
+                                        self.refresh_project_files();
+                                        self.set_status(format!("Renamed cached PDF to {}", strip_history_ts(&new_name)), false);
+                                    }
+                                    Err(e) => self.set_status(e, true),
+                                }
+                            }
+                            self.rename_history_target = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.rename_history_target = None;
                         }
                     });
                 });
@@ -7133,9 +7441,10 @@ fn paint_file_type_icon(ui: &mut Ui, pal: ThemePalette, path: &str) {
         return;
     }
     let p = ui.painter();
-    let l = path.to_lowercase();
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let is_ext = |target: &str| ext.eq_ignore_ascii_case(target);
     let box_r = rect.shrink2(Vec2::new(2.0, 1.0));
-    if l.ends_with(".bib") {
+    if is_ext("bib") {
         // Amber bibliography book icon
         p.rect_filled(box_r, CornerRadius::same(2), pal.amber.gamma_multiply(0.22));
         p.rect_stroke(box_r, CornerRadius::same(2), Stroke::new(1.1, pal.amber), egui::StrokeKind::Inside);
@@ -7143,7 +7452,7 @@ fn paint_file_type_icon(ui: &mut Ui, pal: ThemePalette, path: &str) {
         p.rect_filled(spine, CornerRadius::same(1), pal.amber);
         p.line_segment([egui::pos2(box_r.left() + 5.0, box_r.top() + 4.5), egui::pos2(box_r.right() - 2.0, box_r.top() + 4.5)], Stroke::new(1.0, pal.amber));
         p.line_segment([egui::pos2(box_r.left() + 5.0, box_r.top() + 7.5), egui::pos2(box_r.right() - 3.0, box_r.top() + 7.5)], Stroke::new(1.0, pal.amber));
-    } else if l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".eps") {
+    } else if is_ext("png") || is_ext("jpg") || is_ext("jpeg") || is_ext("eps") {
         // Green picture frame with sun + mountain
         p.rect_filled(box_r, CornerRadius::same(2), pal.green.gamma_multiply(0.2));
         p.rect_stroke(box_r, CornerRadius::same(2), Stroke::new(1.1, pal.green), egui::StrokeKind::Inside);
@@ -7155,18 +7464,19 @@ fn paint_file_type_icon(ui: &mut Ui, pal: ThemePalette, path: &str) {
         ];
         p.add(egui::Shape::convex_polygon(mtn, pal.green, Stroke::NONE));
     } else {
-        let col = if l.ends_with(".pdf") {
+        let is_pdf = is_ext("pdf");
+        let col = if is_pdf {
             pal.red
-        } else if l.ends_with(".tex") {
+        } else if is_ext("tex") {
             pal.accent
-        } else if l.ends_with(".sty") || l.ends_with(".cls") {
+        } else if is_ext("sty") || is_ext("cls") {
             Color32::from_rgb(168, 85, 247)
         } else {
             pal.muted
         };
         p.rect_filled(box_r, CornerRadius::same(2), col.gamma_multiply(0.18));
         p.rect_stroke(box_r, CornerRadius::same(2), Stroke::new(1.1, col), egui::StrokeKind::Inside);
-        if l.ends_with(".pdf") {
+        if is_pdf {
             let band = egui::Rect::from_min_max(
                 egui::pos2(box_r.left() + 1.5, box_r.center().y - 1.5),
                 egui::pos2(box_r.right() - 1.5, box_r.center().y + 2.0),
@@ -7322,6 +7632,18 @@ struct MathTemplate {
     standalone_env: bool,
 }
 
+impl MathTemplate {
+    const fn inline(group: &'static str, label: &'static str, pkgs: &'static [&'static str], latex: &'static str) -> Self {
+        Self { group, label, preview: "", pkgs, latex, display_block: false, standalone_env: false }
+    }
+    const fn block(group: &'static str, label: &'static str, pkgs: &'static [&'static str], latex: &'static str, standalone_env: bool) -> Self {
+        Self { group, label, preview: "", pkgs, latex, display_block: true, standalone_env }
+    }
+    const fn formula(label: &'static str, preview: &'static str, latex: &'static str) -> Self {
+        Self { group: "Formulas", label, preview, pkgs: &["amsmath"], latex, display_block: true, standalone_env: true }
+    }
+}
+
 const MATH_STRUCTURE_GROUPS: &[&str] = &[
     "Fractions",
     "Roots & Powers",
@@ -7331,405 +7653,53 @@ const MATH_STRUCTURE_GROUPS: &[&str] = &[
 ];
 
 const MATH_STRUCTURES: &[MathTemplate] = &[
-    MathTemplate {
-        group: "Fractions",
-        label: "a/b  Fraction",
-        preview: "",
-        pkgs: &[],
-        latex: "\\frac{a}{b}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Fractions",
-        label: "a/b  Display Fraction",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "\\dfrac{a}{b}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Fractions",
-        label: "a/(b/c)  Nested Fraction",
-        preview: "",
-        pkgs: &[],
-        latex: "\\frac{a}{\\frac{b}{c}}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Fractions",
-        label: "a b/c  Mixed Fraction",
-        preview: "",
-        pkgs: &[],
-        latex: "a\\frac{b}{c}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Roots & Powers",
-        label: "√x  Square Root",
-        preview: "",
-        pkgs: &[],
-        latex: "\\sqrt{x}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Roots & Powers",
-        label: "ⁿ√x  n-th Root",
-        preview: "",
-        pkgs: &[],
-        latex: "\\sqrt[n]{x}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Roots & Powers",
-        label: "xⁿ  Superscript / Power",
-        preview: "",
-        pkgs: &[],
-        latex: "x^{n}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Roots & Powers",
-        label: "xᵢ  Subscript",
-        preview: "",
-        pkgs: &[],
-        latex: "x_{i}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Roots & Powers",
-        label: "xᵢⁿ  Sub & Superscript",
-        preview: "",
-        pkgs: &[],
-        latex: "x_{i}^{n}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Calculus & Series",
-        label: "∑  Summation",
-        preview: "",
-        pkgs: &[],
-        latex: "\\sum_{i=1}^{n} a_i",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Calculus & Series",
-        label: "∏  Product",
-        preview: "",
-        pkgs: &[],
-        latex: "\\prod_{i=1}^{n} a_i",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Calculus & Series",
-        label: "∫  Definite Integral",
-        preview: "",
-        pkgs: &[],
-        latex: "\\int_{a}^{b} f(x)\\,dx",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Calculus & Series",
-        label: "∬  Double Integral",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "\\iint_{D} f(x,y)\\,dA",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Calculus & Series",
-        label: "lim  Limit",
-        preview: "",
-        pkgs: &[],
-        latex: "\\lim_{x \\to \\infty} f(x)",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Calculus & Series",
-        label: "dy/dx  Derivative",
-        preview: "",
-        pkgs: &[],
-        latex: "\\frac{dy}{dx}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Calculus & Series",
-        label: "∂f/∂x  Partial Derivative",
-        preview: "",
-        pkgs: &[],
-        latex: "\\frac{\\partial f}{\\partial x}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Matrices & Systems",
-        label: "[2×2]  Bracket Matrix",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "\\begin{bmatrix}\n  a & b \\\\\n  c & d\n\\end{bmatrix}",
-        display_block: true,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Matrices & Systems",
-        label: "(2×2)  Paren Matrix",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "\\begin{pmatrix}\n  a & b \\\\\n  c & d\n\\end{pmatrix}",
-        display_block: true,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Matrices & Systems",
-        label: "|2×2|  Determinant",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "\\begin{vmatrix}\n  a & b \\\\\n  c & d\n\\end{vmatrix}",
-        display_block: true,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Matrices & Systems",
-        label: "[3×3]  Matrix 3×3",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "\\begin{bmatrix}\n  a_{11} & a_{12} & a_{13} \\\\\n  a_{21} & a_{22} & a_{23} \\\\\n  a_{31} & a_{32} & a_{33}\n\\end{bmatrix}",
-        display_block: true,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Matrices & Systems",
-        label: "{  Piecewise / Cases",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "f(x) = \\begin{cases}\n  x^2 & \\text{if } x \\ge 0 \\\\\n  -x & \\text{if } x < 0\n\\end{cases}",
-        display_block: true,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Matrices & Systems",
-        label: "align  Multi-line Derivation",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{align}\n  a &= b + c \\\\\n    &= d\n\\end{align}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Brackets & Accents",
-        label: "C(n,k)  Binomial",
-        preview: "",
-        pkgs: &["amsmath"],
-        latex: "\\binom{n}{k}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Brackets & Accents",
-        label: "( )  Auto Parentheses",
-        preview: "",
-        pkgs: &[],
-        latex: "\\left( \\frac{a}{b} \\right)",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Brackets & Accents",
-        label: "|x|  Absolute / Norm",
-        preview: "",
-        pkgs: &[],
-        latex: "\\left| x \\right|",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Brackets & Accents",
-        label: "v⃗  Vector",
-        preview: "",
-        pkgs: &[],
-        latex: "\\vec{v}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Brackets & Accents",
-        label: "x̄  Overline / Mean",
-        preview: "",
-        pkgs: &[],
-        latex: "\\bar{x}",
-        display_block: false,
-        standalone_env: false,
-    },
-    MathTemplate {
-        group: "Brackets & Accents",
-        label: "x̂  Hat",
-        preview: "",
-        pkgs: &[],
-        latex: "\\hat{x}",
-        display_block: false,
-        standalone_env: false,
-    },
+    MathTemplate::inline("Fractions", "a/b  Fraction", &[], "\\frac{a}{b}"),
+    MathTemplate::inline("Fractions", "a/b  Display Fraction", &["amsmath"], "\\dfrac{a}{b}"),
+    MathTemplate::inline("Fractions", "a/(b/c)  Nested Fraction", &[], "\\frac{a}{\\frac{b}{c}}"),
+    MathTemplate::inline("Fractions", "a b/c  Mixed Fraction", &[], "a\\frac{b}{c}"),
+    MathTemplate::inline("Roots & Powers", "√x  Square Root", &[], "\\sqrt{x}"),
+    MathTemplate::inline("Roots & Powers", "ⁿ√x  n-th Root", &[], "\\sqrt[n]{x}"),
+    MathTemplate::inline("Roots & Powers", "xⁿ  Superscript / Power", &[], "x^{n}"),
+    MathTemplate::inline("Roots & Powers", "xᵢ  Subscript", &[], "x_{i}"),
+    MathTemplate::inline("Roots & Powers", "xᵢⁿ  Sub & Superscript", &[], "x_{i}^{n}"),
+    MathTemplate::inline("Calculus & Series", "∑  Summation", &[], "\\sum_{i=1}^{n} a_i"),
+    MathTemplate::inline("Calculus & Series", "∏  Product", &[], "\\prod_{i=1}^{n} a_i"),
+    MathTemplate::inline("Calculus & Series", "∫  Definite Integral", &[], "\\int_{a}^{b} f(x)\\,dx"),
+    MathTemplate::inline("Calculus & Series", "∬  Double Integral", &["amsmath"], "\\iint_{D} f(x,y)\\,dA"),
+    MathTemplate::inline("Calculus & Series", "lim  Limit", &[], "\\lim_{x \\to \\infty} f(x)"),
+    MathTemplate::inline("Calculus & Series", "dy/dx  Derivative", &[], "\\frac{dy}{dx}"),
+    MathTemplate::inline("Calculus & Series", "∂f/∂x  Partial Derivative", &[], "\\frac{\\partial f}{\\partial x}"),
+    MathTemplate::block("Matrices & Systems", "[2×2]  Bracket Matrix", &["amsmath"], "\\begin{bmatrix}\n  a & b \\\\\n  c & d\n\\end{bmatrix}", false),
+    MathTemplate::block("Matrices & Systems", "(2×2)  Paren Matrix", &["amsmath"], "\\begin{pmatrix}\n  a & b \\\\\n  c & d\n\\end{pmatrix}", false),
+    MathTemplate::block("Matrices & Systems", "|2×2|  Determinant", &["amsmath"], "\\begin{vmatrix}\n  a & b \\\\\n  c & d\n\\end{vmatrix}", false),
+    MathTemplate::block("Matrices & Systems", "[3×3]  Matrix 3×3", &["amsmath"], "\\begin{bmatrix}\n  a_{11} & a_{12} & a_{13} \\\\\n  a_{21} & a_{22} & a_{23} \\\\\n  a_{31} & a_{32} & a_{33}\n\\end{bmatrix}", false),
+    MathTemplate::block("Matrices & Systems", "{  Piecewise / Cases", &["amsmath"], "f(x) = \\begin{cases}\n  x^2 & \\text{if } x \\ge 0 \\\\\n  -x & \\text{if } x < 0\n\\end{cases}", false),
+    MathTemplate::block("Matrices & Systems", "align  Multi-line Derivation", &["amsmath"], "\n\\begin{align}\n  a &= b + c \\\\\n    &= d\n\\end{align}\n", true),
+    MathTemplate::inline("Brackets & Accents", "C(n,k)  Binomial", &["amsmath"], "\\binom{n}{k}"),
+    MathTemplate::inline("Brackets & Accents", "( )  Auto Parentheses", &[], "\\left( \\frac{a}{b} \\right)"),
+    MathTemplate::inline("Brackets & Accents", "|x|  Absolute / Norm", &[], "\\left| x \\right|"),
+    MathTemplate::inline("Brackets & Accents", "v⃗  Vector", &[], "\\vec{v}"),
+    MathTemplate::inline("Brackets & Accents", "x̄  Overline / Mean", &[], "\\bar{x}"),
+    MathTemplate::inline("Brackets & Accents", "x̂  Hat", &[], "\\hat{x}"),
 ];
 
 const MATH_FORMULAS: &[MathTemplate] = &[
-    MathTemplate {
-        group: "Formulas",
-        label: "Quadratic Formula",
-        preview: "x = (-b ± √(b² - 4ac)) / 2a",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Pythagorean Theorem",
-        preview: "a² + b² = c²",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  a^2 + b^2 = c^2\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Binomial Expansion",
-        preview: "(a + b)ⁿ = Σ C(n,k) aⁿ⁻ᵏ bᵏ",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  (a + b)^n = \\sum_{k=0}^{n} \\binom{n}{k} a^{n-k} b^k\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Euler's Identity",
-        preview: "e^(iπ) + 1 = 0",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  e^{i\\pi} + 1 = 0\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Taylor Series",
-        preview: "f(x) = Σ f⁽ⁿ⁾(a)/n! · (x - a)ⁿ",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  f(x) = \\sum_{n=0}^{\\infty} \\frac{f^{(n)}(a)}{n!}(x - a)^n\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Normal / Gaussian PDF",
-        preview: "f(x) = 1/(σ√2π) exp(-½((x-μ)/σ)²)",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  f(x) = \\frac{1}{\\sigma\\sqrt{2\\pi}} \\exp\\!\\left(-\\frac{1}{2}\\left(\\frac{x - \\mu}{\\sigma}\\right)^2\\right)\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Bayes' Theorem",
-        preview: "P(A|B) = P(B|A)P(A) / P(B)",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  P(A \\mid B) = \\frac{P(B \\mid A)\\,P(A)}{P(B)}\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Arithmetic Mean & Std Dev",
-        preview: "x̄ = (1/n)Σxᵢ,  s = √(Σ(xᵢ - x̄)²/(n-1))",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  \\bar{x} = \\frac{1}{n}\\sum_{i=1}^{n} x_i, \\qquad s = \\sqrt{\\frac{1}{n-1}\\sum_{i=1}^{n}(x_i - \\bar{x})^2}\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Fourier Transform",
-        preview: "f̂(ω) = ∫ f(t) e^(-iωt) dt",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  \\hat{f}(\\omega) = \\int_{-\\infty}^{\\infty} f(t)\\,e^{-i\\omega t}\\,dt\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Derivative Definition",
-        preview: "f'(x) = lim(h→0) (f(x+h) - f(x)) / h",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  f'(x) = \\lim_{h \\to 0} \\frac{f(x + h) - f(x)}{h}\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Integration by Parts",
-        preview: "∫ u dv = uv - ∫ v du",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  \\int u\\,dv = uv - \\int v\\,du\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Softmax Function",
-        preview: "softmax(z)ᵢ = e^(zᵢ) / Σ e^(zⱼ)",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  \\operatorname{softmax}(z)_i = \\frac{e^{z_i}}{\\sum_{j=1}^{K} e^{z_j}}\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Mean Squared Error (MSE)",
-        preview: "MSE = (1/n) Σ (yᵢ - ŷᵢ)²",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  \\mathrm{MSE} = \\frac{1}{n}\\sum_{i=1}^{n}(y_i - \\hat{y}_i)^2\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Newton's Law of Gravitation",
-        preview: "F = G (m₁ m₂) / r²",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  F = G\\frac{m_1 m_2}{r^2}\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "Mass-Energy Equivalence",
-        preview: "E = mc²",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  E = mc^2\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
-    MathTemplate {
-        group: "Formulas",
-        label: "System of Linear Equations",
-        preview: "{ a₁x + b₁y = c₁ ; a₂x + b₂y = c₂ }",
-        pkgs: &["amsmath"],
-        latex: "\n\\begin{equation}\n  \\begin{cases}\n    a_1 x + b_1 y = c_1 \\\\\n    a_2 x + b_2 y = c_2\n  \\end{cases}\n\\end{equation}\n",
-        display_block: true,
-        standalone_env: true,
-    },
+    MathTemplate::formula("Quadratic Formula", "x = (-b ± √(b² - 4ac)) / 2a", "\n\\begin{equation}\n  x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n\\end{equation}\n"),
+    MathTemplate::formula("Pythagorean Theorem", "a² + b² = c²", "\n\\begin{equation}\n  a^2 + b^2 = c^2\n\\end{equation}\n"),
+    MathTemplate::formula("Binomial Expansion", "(a + b)ⁿ = Σ C(n,k) aⁿ⁻ᵏ bᵏ", "\n\\begin{equation}\n  (a + b)^n = \\sum_{k=0}^{n} \\binom{n}{k} a^{n-k} b^k\n\\end{equation}\n"),
+    MathTemplate::formula("Euler's Identity", "e^(iπ) + 1 = 0", "\n\\begin{equation}\n  e^{i\\pi} + 1 = 0\n\\end{equation}\n"),
+    MathTemplate::formula("Taylor Series", "f(x) = Σ f⁽ⁿ⁾(a)/n! · (x - a)ⁿ", "\n\\begin{equation}\n  f(x) = \\sum_{n=0}^{\\infty} \\frac{f^{(n)}(a)}{n!}(x - a)^n\n\\end{equation}\n"),
+    MathTemplate::formula("Normal / Gaussian PDF", "f(x) = 1/(σ√2π) exp(-½((x-μ)/σ)²)", "\n\\begin{equation}\n  f(x) = \\frac{1}{\\sigma\\sqrt{2\\pi}} \\exp\\!\\left(-\\frac{1}{2}\\left(\\frac{x - \\mu}{\\sigma}\\right)^2\\right)\n\\end{equation}\n"),
+    MathTemplate::formula("Bayes' Theorem", "P(A|B) = P(B|A)P(A) / P(B)", "\n\\begin{equation}\n  P(A \\mid B) = \\frac{P(B \\mid A)\\,P(A)}{P(B)}\n\\end{equation}\n"),
+    MathTemplate::formula("Arithmetic Mean & Std Dev", "x̄ = (1/n)Σxᵢ,  s = √(Σ(xᵢ - x̄)²/(n-1))", "\n\\begin{equation}\n  \\bar{x} = \\frac{1}{n}\\sum_{i=1}^{n} x_i, \\qquad s = \\sqrt{\\frac{1}{n-1}\\sum_{i=1}^{n}(x_i - \\bar{x})^2}\n\\end{equation}\n"),
+    MathTemplate::formula("Fourier Transform", "f̂(ω) = ∫ f(t) e^(-iωt) dt", "\n\\begin{equation}\n  \\hat{f}(\\omega) = \\int_{-\\infty}^{\\infty} f(t)\\,e^{-i\\omega t}\\,dt\n\\end{equation}\n"),
+    MathTemplate::formula("Derivative Definition", "f'(x) = lim(h→0) (f(x+h) - f(x)) / h", "\n\\begin{equation}\n  f'(x) = \\lim_{h \\to 0} \\frac{f(x + h) - f(x)}{h}\n\\end{equation}\n"),
+    MathTemplate::formula("Integration by Parts", "∫ u dv = uv - ∫ v du", "\n\\begin{equation}\n  \\int u\\,dv = uv - \\int v\\,du\n\\end{equation}\n"),
+    MathTemplate::formula("Softmax Function", "softmax(z)ᵢ = e^(zᵢ) / Σ e^(zⱼ)", "\n\\begin{equation}\n  \\operatorname{softmax}(z)_i = \\frac{e^{z_i}}{\\sum_{j=1}^{K} e^{z_j}}\n\\end{equation}\n"),
+    MathTemplate::formula("Mean Squared Error (MSE)", "MSE = (1/n) Σ (yᵢ - ŷᵢ)²", "\n\\begin{equation}\n  \\mathrm{MSE} = \\frac{1}{n}\\sum_{i=1}^{n}(y_i - \\hat{y}_i)^2\n\\end{equation}\n"),
+    MathTemplate::formula("Newton's Law of Gravitation", "F = G (m₁ m₂) / r²", "\n\\begin{equation}\n  F = G\\frac{m_1 m_2}{r^2}\n\\end{equation}\n"),
+    MathTemplate::formula("Mass-Energy Equivalence", "E = mc²", "\n\\begin{equation}\n  E = mc^2\n\\end{equation}\n"),
+    MathTemplate::formula("System of Linear Equations", "{ a₁x + b₁y = c₁ ; a₂x + b₂y = c₂ }", "\n\\begin{equation}\n  \\begin{cases}\n    a_1 x + b_1 y = c_1 \\\\\n    a_2 x + b_2 y = c_2\n  \\end{cases}\n\\end{equation}\n"),
 ];
 
 const MATH_GREEK_LOWER: &[(&str, &str)] = &[
