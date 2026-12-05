@@ -30,6 +30,11 @@ pub fn install_fonts(ctx: &egui::Context, text_scale: f32) {
         }
     }
 
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+        fonts.font_data.insert("sys_sym".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.families.entry(FontFamily::Proportional).or_default().push("sys_sym".into());
+    }
+
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf") {
         fonts.font_data.insert("sys_bold".into(), Arc::new(FontData::from_owned(bytes)));
         fonts.families.insert(FontFamily::Name("Bold".into()), vec!["sys_bold".into()]);
@@ -236,12 +241,18 @@ impl ThemeKind {
         v.override_text_color = Some(p.text);
         v.selection.bg_fill = p.accent.linear_multiply(0.32);
         v.selection.stroke = Stroke::new(1.0, p.accent);
+        let frosted_shadow = Shadow {
+            offset: [0, 8],
+            blur: 26,
+            spread: 1,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if p.is_dark { 110 } else { 36 }),
+        };
         v.window_stroke = Stroke::new(1.0, p.glass_border_color());
-        v.window_fill = p.glass_panel_color();
+        v.window_fill = p.glass_menu_color();
         v.window_corner_radius = CornerRadius::same(10);
-        v.menu_corner_radius = CornerRadius::same(8);
-        v.window_shadow = p.glass_shadow();
-        v.popup_shadow = p.glass_shadow();
+        v.menu_corner_radius = CornerRadius::same(10);
+        v.window_shadow = frosted_shadow;
+        v.popup_shadow = frosted_shadow;
         v.text_edit_bg_color = Some(p.glass_card_color());
 
         // Minimal: borderless controls at rest, a soft fill on hover, accent only when pressed.
@@ -328,12 +339,69 @@ impl ThemePalette {
         }
     }
 
+    pub fn glass_menu_color(self) -> Color32 {
+        let [r, g, b, _] = self.panel.to_array();
+        if self.is_dark {
+            let mix = |c: u8, t: u8| ((c as u16 * 88 + t as u16 * 12) / 100) as u8;
+            Color32::from_rgba_unmultiplied(mix(r, 200), mix(g, 210), mix(b, 235), 236)
+        } else {
+            let mix = |c: u8| ((c as u16 * 85 + 255 * 15) / 100) as u8;
+            Color32::from_rgba_unmultiplied(mix(r), mix(g), mix(b), 244)
+        }
+    }
+
+    pub fn glass_menu_frame(self) -> Frame {
+        Frame::new()
+            .fill(self.glass_menu_color())
+            .stroke(Stroke::new(1.0, self.glass_border_color()))
+            .corner_radius(CornerRadius::same(10))
+            .shadow(Shadow {
+                offset: [0, 8],
+                blur: 26,
+                spread: 1,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, if self.is_dark { 110 } else { 36 }),
+            })
+            .inner_margin(Margin::same(6))
+    }
+
     pub fn glass_panel_frame(self, margin: Margin) -> Frame {
         Frame::new()
             .fill(self.glass_panel_color())
             .stroke(Stroke::new(1.0, self.glass_border_color()))
             .inner_margin(margin)
     }
+}
+
+/// Soft frosted backdrop veil & multi-step top specular highlight inside header menu popups.
+pub fn paint_frosted_menu_bg(ui: &Ui, pal: ThemePalette) {
+    let ctx = ui.ctx();
+    let mut screen = ctx.content_rect();
+    screen.min.y = (screen.min.y + 38.0).min(screen.max.y);
+    let veil = if pal.is_dark {
+        Color32::from_rgba_unmultiplied(12, 14, 20, 40)
+    } else {
+        Color32::from_rgba_unmultiplied(245, 246, 250, 36)
+    };
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("frosted_menu_veil")))
+        .rect_filled(screen, CornerRadius::ZERO, veil);
+
+    let r = ui.max_rect().expand(6.0);
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(r);
+    let band_h = (r.height() * 0.45 / 6.0).max(2.0);
+    let base_alpha = if pal.is_dark { 18.0 } else { 52.0 };
+    for step in 0..6 {
+        let frac = 1.0 - (step as f32 / 6.0);
+        let y0 = r.top() + step as f32 * band_h;
+        let strip = egui::Rect::from_min_max(egui::pos2(r.left(), y0), egui::pos2(r.right(), y0 + band_h));
+        painter.rect_filled(strip, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(255, 255, 255, (base_alpha * frac * frac) as u8));
+    }
+    let accent_mist = Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), if pal.is_dark { 18 } else { 14 });
+    painter.circle_filled(egui::pos2(r.left() + r.width() * 0.2, r.top() + 8.0), r.width().max(80.0) * 0.5, accent_mist);
+    let edge_col = Color32::from_rgba_unmultiplied(255, 255, 255, if pal.is_dark { 46 } else { 140 });
+    painter.line_segment([egui::pos2(r.left() + 8.0, r.top() + 1.0), egui::pos2(r.right() - 8.0, r.top() + 1.0)], Stroke::new(1.0, edge_col));
 }
 
 /// Paint subtle ambient gradient orbs behind translucent glass panels.

@@ -1,10 +1,15 @@
 use crate::backend::{
-    ask_ai, builtin_google_client, chat_stream, compile_tex, delete_template, get_claude_key, get_gemini_auth, get_gemini_key, google_oauth_info, history,
-    import_template_from_url, import_zip, inject_project_context, list_projects, list_templates, load_edit_history, log_event, make_diagram, model_list,
-    new_project, ollama_models, parse_file_edits, parse_google_client_json, profile, project_dir, read_log, record_edit_history, safe_path,
-    save_asset, save_claude_key, save_gemini_key, save_profile, sign_out_claude, sign_out_google, start_google_oauth_login,
-    strip_fences, synctex, walk, EditHistoryEntry, CLAUDE_MODELS, EDIT_HISTORY_KEEP, GEMINI_MODELS, LOGO, WRITE_SYSTEM,
+    apply_ai_action_to_text, ask_ai, builtin_google_client, chat_stream, compile_tex, compute_line_diff,
+    delete_history_files, delete_template, get_claude_key, get_gemini_auth, get_gemini_key, google_oauth_info,
+    history_with_sizes, import_template_from_url, import_zip, in_progress_edit_files, inject_project_context,
+    list_projects, list_templates, load_chat_sessions, load_edit_history, log_event, make_diagram, model_list,
+    new_project, ollama_models, parse_ai_actions, parse_google_client_json, profile, project_dir, read_log,
+    record_edit_history, safe_path, save_asset, save_chat_sessions, save_claude_key, save_gemini_key,
+    save_profile, sign_out_claude, sign_out_google, start_google_oauth_login, strip_edit_blocks_for_display,
+    strip_fences, synctex, synctex_forward, walk, AiEditKind, DiffLine, DiffLineKind, EditHistoryEntry, CLAUDE_MODELS,
+    EDIT_HISTORY_KEEP, GEMINI_MODELS, LOGO, WRITE_SYSTEM,
 };
+use std::fmt::Write as _;
 use crate::editor::{
     char_of_line, ensure_package, highlight_latex, indent_selection, insert_at_cursor,
     line_col_of_char, toggle_comment, wrap_selection,
@@ -13,8 +18,8 @@ use crate::gdrive::{
     link_drive_folder, load_drive_meta, share_drive_folder, sync_project_with_drive,
     sync_project_with_local_folder, DriveSyncReport,
 };
-use crate::pdf::{render_pdf_file, RenderedPage};
-use crate::theme::{install_fonts, paint_glass_backdrop, ThemeKind, ThemePalette};
+use crate::pdf::{render_pdf_file, PdfChar, RenderedPage};
+use crate::theme::{install_fonts, paint_frosted_menu_bg, paint_glass_backdrop, ThemeKind, ThemePalette};
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2,
@@ -35,10 +40,17 @@ enum ViewMode {
     Pdf,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AiTab {
     Chat,
     Edit,
+}
+
+struct PdfPageView {
+    tex: TextureHandle,
+    pt_width: f32,
+    pt_height: f32,
+    chars: Vec<PdfChar>,
 }
 
 #[derive(Clone)]
@@ -48,10 +60,92 @@ struct CompileError {
     msg: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum ChangeStatus {
+    Pending,
+    Applied,
+    Reverted,
+    Failed(String),
+}
+
+enum FileRowReq {
+    Open(String),
+    Rename(String),
+    Delete(String),
+}
+
+#[derive(Clone)]
+struct AppliedFileChange {
+    file: String,
+    mode_label: String, // "Patch", "Rewrite", "New"
+    before: Option<String>,
+    after: String,
+    added: usize,
+    removed: usize,
+    diff_lines: Vec<DiffLine>,
+    status: ChangeStatus,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum TurnCompileStatus {
+    Compiling,
+    Success { ms: u64 },
+    Failed { errors: usize },
+}
+
+#[derive(Clone)]
 struct ChatMessage {
     role: String, // "user" | "assistant"
     text: String,
     thinking: String,
+    context_badge: String,
+    is_auto: bool,
+    changes: Vec<AppliedFileChange>,
+    compile_status: Option<TurnCompileStatus>,
+}
+
+#[derive(Clone)]
+struct ChatSession {
+    id: u64,
+    title: String,
+    mode: AiTab,
+    messages: Vec<ChatMessage>,
+}
+
+struct AgentRunState {
+    session_id: u64,
+    assistant_msg_idx: usize,
+    auto_apply: bool,
+    auto_debug: bool,
+    debug_pass: usize,
+    max_debug_passes: usize,
+    awaiting_compile: bool,
+}
+
+#[derive(Clone)]
+struct DiffPreview {
+    file: String,
+    proposed: String,
+    added: usize,
+    removed: usize,
+    diff_lines: Vec<DiffLine>,
+    recompile_after: bool,
+    read_only: bool,
+    chat_ref: Option<(u64, usize, usize)>, // (session_id, msg_idx, change_idx)
+}
+
+impl DiffPreview {
+    fn new(
+        file: String,
+        original: &str,
+        proposed: String,
+        recompile_after: bool,
+        read_only: bool,
+        chat_ref: Option<(u64, usize, usize)>,
+    ) -> Self {
+        let (added, removed, diff_lines) = compute_line_diff(original, &proposed);
+        Self { file, proposed, added, removed, diff_lines, recompile_after, read_only, chat_ref }
+    }
 }
 
 enum ChatEvent {
@@ -157,6 +251,11 @@ pub struct TexCraftApp {
     auto_save: bool,
     cursor_range: Option<(usize, usize)>,
     jump_to_line: Option<usize>,
+    code_scroll_to_line: Option<usize>,
+    code_flash_line: Option<(usize, Instant)>,
+    gutter_cache_lines: usize,
+    gutter_cache_errs: Vec<usize>,
+    gutter_cache_text: String,
 
     // File actions
     show_new_file_dlg: bool,
@@ -167,32 +266,46 @@ pub struct TexCraftApp {
 
     // Compile & PDF
     compiling: bool,
+    has_compiled: bool,
     compile_log: String,
     compile_errors: Vec<CompileError>,
     show_logs_drawer: bool,
     current_pdf_rel: Option<String>,
     pdf_zoom: f32,
-    pdf_pages: Vec<(TextureHandle, f32, f32)>,
+    pdf_pages: Vec<PdfPageView>,
+    pdf_sel: Option<(usize, usize, usize)>, // (page_idx, anchor_char_idx, focus_char_idx)
+    pdf_scroll_to: Option<(usize, f32)>,
+    pdf_flash: Option<(usize, f32, f32, f32, f32, Instant)>,
     pdf_rendering: bool,
     pdf_err: String,
-    pdf_history: Vec<(String, u64)>,
+    pdf_history: Vec<(String, u64, u64)>, // (filename, unix_secs, size_bytes)
+    selected_pdf_history: BTreeSet<String>,
     preview_image: Option<(String, TextureHandle)>,
 
     // AI state
     show_files_drawer: bool,
     show_ai_drawer: bool,
+    files_panel_w: f32,
+    ai_panel_w: f32,
     ai_tab: AiTab,
     models: Vec<(String, String, String)>, // (display, provider, model_id)
     selected_model_idx: usize,
     full_project_access: bool,
-    chat_messages: Vec<ChatMessage>,
+    ai_auto_apply: bool,
+    ai_auto_debug: bool,
+    chat_sessions: Vec<ChatSession>,
+    active_chat_id: u64,
+    active_edit_id: u64,
+    next_session_id: u64,
     chat_input: String,
+    edit_chat_input: String,
     chat_streaming: bool,
+    streaming_session_id: Option<u64>,
     chat_rx: Option<mpsc::Receiver<ChatEvent>>,
     chat_cancel: Arc<AtomicBool>,
-    ai_edit_instruction: String,
+    agent_run: Option<AgentRunState>,
     ai_edit_busy: bool,
-    ai_diff_proposal: Option<(String, String, bool)>, // (original, proposed, recompile_after)
+    ai_diff_proposal: Option<DiffPreview>,
 
     // Tool dialogs
     show_image_dlg: bool,
@@ -214,6 +327,8 @@ pub struct TexCraftApp {
     nn_busy: bool,
 
     show_symbols_dlg: bool,
+    symbols_tab: u8,
+    symbols_auto_math: bool,
     show_hw_dlg: bool,
     hw_prompt: String,
     hw_busy: bool,
@@ -237,8 +352,8 @@ pub struct TexCraftApp {
 
 impl TexCraftApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_project: Option<String>) -> Self {
-        let text_scale = cc.egui_ctx.data_mut(|d| d.get_persisted::<f32>(egui::Id::new(TEXT_SCALE_ID))).unwrap_or(1.0);
-        let icon_scale = cc.egui_ctx.data_mut(|d| d.get_persisted::<f32>(egui::Id::new(ICON_SCALE_ID))).unwrap_or(1.0);
+        let text_scale = cc.egui_ctx.data_mut(|d| d.get_persisted::<f32>(egui::Id::unique(TEXT_SCALE_ID))).unwrap_or(1.0);
+        let icon_scale = cc.egui_ctx.data_mut(|d| d.get_persisted::<f32>(egui::Id::unique(ICON_SCALE_ID))).unwrap_or(1.0);
         install_fonts(&cc.egui_ctx, text_scale);
         let prof = profile();
         let theme = prof["theme"]
@@ -290,10 +405,10 @@ impl TexCraftApp {
             pending_cursor: None,
             thumbs: HashMap::new(),
             thumb_jobs: 0,
-            ai_autofix: cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::new(AUTOFIX_ID))).unwrap_or(false),
+            ai_autofix: cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(AUTOFIX_ID))).unwrap_or(false),
             autofix_attempts: 0,
             autofix_pending: false,
-            pinned: cc.egui_ctx.data_mut(|d| d.get_persisted::<Vec<String>>(egui::Id::new(PINNED_ID))).unwrap_or_default().into_iter().collect(),
+            pinned: cc.egui_ctx.data_mut(|d| d.get_persisted::<Vec<String>>(egui::Id::unique(PINNED_ID))).unwrap_or_default().into_iter().collect(),
             claude_key_set: get_claude_key().is_ok(),
             compiler_desc: find_compiler_desc(),
             show_profile_dlg: false,
@@ -329,6 +444,11 @@ impl TexCraftApp {
             auto_save: true,
             cursor_range: None,
             jump_to_line: None,
+            code_scroll_to_line: None,
+            code_flash_line: None,
+            gutter_cache_lines: 0,
+            gutter_cache_errs: vec![],
+            gutter_cache_text: String::new(),
 
             show_new_file_dlg: false,
             new_file_name: String::new(),
@@ -337,29 +457,46 @@ impl TexCraftApp {
             confirm_delete_file: None,
 
             compiling: false,
+            has_compiled: false,
             compile_log: String::new(),
             compile_errors: vec![],
             show_logs_drawer: false,
             current_pdf_rel: None,
             pdf_zoom: 1.0,
             pdf_pages: vec![],
+            pdf_sel: None,
+            pdf_scroll_to: None,
+            pdf_flash: None,
             pdf_rendering: false,
             pdf_err: String::new(),
             pdf_history: vec![],
+            selected_pdf_history: BTreeSet::new(),
             preview_image: None,
 
             show_files_drawer: true,
             show_ai_drawer: false,
+            files_panel_w: 220.0,
+            ai_panel_w: 340.0,
             ai_tab: AiTab::Chat,
             models: vec![],
             selected_model_idx: 0,
             full_project_access: true,
-            chat_messages: vec![],
+            ai_auto_apply: cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(AUTO_APPLY_ID))).unwrap_or(true),
+            ai_auto_debug: cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(AUTO_DEBUG_ID))).unwrap_or(true),
+            chat_sessions: vec![
+                ChatSession { id: 1, title: "New Chat".into(), mode: AiTab::Chat, messages: vec![] },
+                ChatSession { id: 2, title: "New Edit Session".into(), mode: AiTab::Edit, messages: vec![] },
+            ],
+            active_chat_id: 1,
+            active_edit_id: 2,
+            next_session_id: 3,
             chat_input: String::new(),
+            edit_chat_input: String::new(),
             chat_streaming: false,
+            streaming_session_id: None,
             chat_rx: None,
             chat_cancel: Arc::new(AtomicBool::new(false)),
-            ai_edit_instruction: String::new(),
+            agent_run: None,
             ai_edit_busy: false,
             ai_diff_proposal: None,
 
@@ -382,6 +519,8 @@ impl TexCraftApp {
             nn_busy: false,
 
             show_symbols_dlg: false,
+            symbols_tab: 0,
+            symbols_auto_math: true,
             show_hw_dlg: false,
             hw_prompt: String::new(),
             hw_busy: false,
@@ -403,7 +542,7 @@ impl TexCraftApp {
         };
         app.refresh_models();
         // First run (or signed out): show the sign-in page until the user connects an account or skips it.
-        let skipped = cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::new(LOGIN_SKIPPED))).unwrap_or(false);
+        let skipped = cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(LOGIN_SKIPPED))).unwrap_or(false);
         app.show_login = !skipped && !app.gemini_key_set && !app.claude_key_set;
         if let Some(p) = initial_project {
             app.open_project_by_name(&cc.egui_ctx, &p);
@@ -442,11 +581,18 @@ impl TexCraftApp {
             Ok(root) => {
                 self.open_project = Some(name.to_string());
                 self.open_project_root = Some(root.clone());
-                self.chat_messages.clear();
+                self.load_project_chat_sessions();
+                self.has_compiled = false;
                 self.compile_errors.clear();
                 self.compile_log.clear();
                 self.ai_diff_proposal = None;
                 self.preview_image = None;
+                self.pdf_sel = None;
+                self.pdf_scroll_to = None;
+                self.pdf_flash = None;
+                self.code_scroll_to_line = None;
+                self.code_flash_line = None;
+                self.selected_pdf_history.clear();
                 self.refresh_project_files();
                 // Pick main.tex or first .tex
                 let first_tex = self
@@ -488,7 +634,8 @@ impl TexCraftApp {
             walk(root, root, &mut f);
             f.sort();
             self.files = f;
-            self.pdf_history = history(root);
+            self.pdf_history = history_with_sizes(root);
+            self.selected_pdf_history.retain(|n| self.pdf_history.iter().any(|(h, _, _)| h == n));
             self.edit_history = load_edit_history(root);
         }
     }
@@ -662,6 +809,7 @@ impl TexCraftApp {
             return;
         }
         self.current_pdf_rel = Some(rel.to_string());
+        self.pdf_sel = None;
         self.pdf_rendering = true;
         self.pdf_err.clear();
         let rel_owned = rel.to_string();
@@ -674,8 +822,380 @@ impl TexCraftApp {
         });
     }
 
-    fn start_chat_send(&mut self, ctx: &egui::Context) {
-        let q = self.chat_input.trim().to_string();
+    /// Double-click on a PDF sentence: jump to the matching LaTeX source file and line (SyncTeX + text fallback).
+    fn jump_pdf_to_code(&mut self, ctx: &egui::Context, page_idx: usize, pt_x: f32, pt_y: f32) {
+        let mut target: Option<(String, usize)> = None;
+        if let (Some(root), Some(pdf_rel)) = (&self.open_project_root, &self.current_pdf_rel) {
+            if let Ok(v) = synctex(root, pdf_rel, (page_idx + 1) as u32, pt_x as f64, pt_y as f64) {
+                if let (Some(file), Some(line)) = (v["file"].as_str(), v["line"].as_u64()) {
+                    target = Some((file.to_string(), (line as usize).max(1)));
+                }
+            }
+        }
+
+        // Plain-text fallback when .synctex.gz is unavailable
+        if target.is_none() {
+            if let Some(page) = self.pdf_pages.get(page_idx) {
+                if let Some(cidx) = nearest_pdf_char(&page.chars, pt_x, pt_y) {
+                    let y_mid = (page.chars[cidx].y0 + page.chars[cidx].y1) * 0.5;
+                    let h = (page.chars[cidx].y1 - page.chars[cidx].y0).max(6.0);
+                    let mut lo = cidx;
+                    while lo > 0 && ((page.chars[lo - 1].y0 + page.chars[lo - 1].y1) * 0.5 - y_mid).abs() <= h * 0.7 {
+                        lo -= 1;
+                    }
+                    let mut hi = cidx;
+                    while hi + 1 < page.chars.len()
+                        && ((page.chars[hi + 1].y0 + page.chars[hi + 1].y1) * 0.5 - y_mid).abs() <= h * 0.7
+                    {
+                        hi += 1;
+                    }
+                    let line_str = extract_selected_pdf_text(&page.chars, lo, hi);
+                    let words: Vec<String> = line_str
+                        .split_whitespace()
+                        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+                        .filter(|w| w.len() >= 3)
+                        .collect();
+                    let phrase = if words.len() >= 3 {
+                        words[..words.len().min(5)].join(" ")
+                    } else {
+                        words.join(" ")
+                    };
+                    if phrase.len() >= 6 {
+                        if !self.current_file.is_empty() {
+                            if let Some((ln_idx, _)) = self
+                                .code_text
+                                .lines()
+                                .enumerate()
+                                .find(|(_, l)| plain_latex_line(l).contains(&phrase))
+                            {
+                                target = Some((self.current_file.clone(), ln_idx + 1));
+                            }
+                        }
+                        if target.is_none() {
+                            if let Some(root) = &self.open_project_root {
+                                for f in &self.files {
+                                    if f.to_lowercase().ends_with(".tex") && f != &self.current_file {
+                                        if let Ok(p) = safe_path(root, f) {
+                                            if let Ok(txt) = fs::read_to_string(p) {
+                                                if let Some((ln_idx, _)) = txt
+                                                    .lines()
+                                                    .enumerate()
+                                                    .find(|(_, l)| plain_latex_line(l).contains(&phrase))
+                                                {
+                                                    target = Some((f.clone(), ln_idx + 1));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((file, line)) = target {
+            if self.view_mode == ViewMode::Pdf {
+                self.view_mode = ViewMode::Split;
+            }
+            if self.current_file != file {
+                self.open_file(ctx, &file);
+            }
+            self.jump_to_line = Some(line);
+            self.code_scroll_to_line = Some(line);
+            self.code_flash_line = Some((line, Instant::now()));
+            self.set_status(format!("Jumped to {file}:{line}"), false);
+            ctx.request_repaint();
+        } else {
+            self.set_status("No matching LaTeX line found here (recompile for exact sync)", false);
+        }
+    }
+
+    /// Double-click (or right-click -> Jump to PDF) in LaTeX editor: locate and highlight that sentence in PDF.
+    fn jump_code_to_pdf(&mut self, ctx: &egui::Context, line: usize) {
+        if self.pdf_pages.is_empty() || self.current_file.is_empty() {
+            return;
+        }
+        let mut target: Option<(usize, f32, f32, f32, f32)> = None;
+        if let (Some(root), Some(pdf_rel)) = (&self.open_project_root, &self.current_pdf_rel) {
+            if let Ok(v) = synctex_forward(root, pdf_rel, &self.current_file, line) {
+                if let (Some(pg), Some(x), Some(y), Some(w), Some(h)) = (
+                    v["page"].as_u64(),
+                    v["x"].as_f64(),
+                    v["y"].as_f64(),
+                    v["w"].as_f64(),
+                    v["h"].as_f64(),
+                ) {
+                    let pidx = (pg as usize).saturating_sub(1);
+                    if pidx < self.pdf_pages.len() {
+                        target = Some((pidx, x as f32, y as f32, w as f32, h as f32));
+                    }
+                }
+            }
+        }
+
+        // Plain-text fallback if .synctex.gz doesn't map that line
+        if target.is_none() {
+            let src_line = self.code_text.lines().nth(line.saturating_sub(1)).unwrap_or("");
+            let cleaned = plain_latex_line(src_line);
+            target = find_phrase_in_pdf_pages(&self.pdf_pages, &cleaned);
+        }
+
+        if let Some((pidx, x, y, w, h)) = target {
+            if self.view_mode == ViewMode::Code {
+                self.view_mode = ViewMode::Split;
+            }
+            self.pdf_scroll_to = Some((pidx, y));
+            self.pdf_flash = Some((pidx, x, y, w, h, Instant::now()));
+            self.set_status(format!("Jumped to PDF page {}", pidx + 1), false);
+            ctx.request_repaint();
+        } else {
+            self.set_status("Recompile once to sync this line with the PDF", false);
+        }
+    }
+
+    fn selected_text_with_lines(text: &str, cursor_range: Option<(usize, usize)>) -> Option<(usize, usize, String)> {
+        let (a, b) = cursor_range?;
+        let char_count = text.chars().count();
+        let (s, e) = (a.min(b).min(char_count), a.max(b).min(char_count));
+        if s == e {
+            return None;
+        }
+        let bs = crate::editor::char_to_byte(text, s);
+        let be = crate::editor::char_to_byte(text, e);
+        let (l1, _) = line_col_of_char(text, s);
+        let (l2, _) = line_col_of_char(text, e);
+        Some((l1, l2, text[bs..be].to_string()))
+    }
+
+    fn session_index_by_id(&self, id: u64) -> Option<usize> {
+        self.chat_sessions.iter().position(|s| s.id == id)
+    }
+
+    fn active_session_id(&self, mode: AiTab) -> u64 {
+        match mode {
+            AiTab::Chat => self.active_chat_id,
+            AiTab::Edit => self.active_edit_id,
+        }
+    }
+
+    fn set_active_session_id(&mut self, mode: AiTab, id: u64) {
+        match mode {
+            AiTab::Chat => self.active_chat_id = id,
+            AiTab::Edit => self.active_edit_id = id,
+        }
+    }
+
+    fn ensure_active_session(&mut self, mode: AiTab) -> usize {
+        let cur_id = self.active_session_id(mode);
+        if let Some(idx) = self.chat_sessions.iter().position(|s| s.id == cur_id && s.mode == mode) {
+            return idx;
+        }
+        if let Some(idx) = self.chat_sessions.iter().position(|s| s.mode == mode) {
+            let id = self.chat_sessions[idx].id;
+            self.set_active_session_id(mode, id);
+            return idx;
+        }
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let title = if mode == AiTab::Edit { "New Edit Session" } else { "New Chat" };
+        self.chat_sessions.push(ChatSession {
+            id,
+            title: title.into(),
+            mode,
+            messages: vec![],
+        });
+        self.set_active_session_id(mode, id);
+        self.chat_sessions.len() - 1
+    }
+
+    fn new_ai_session(&mut self, mode: AiTab) {
+        if self.chat_streaming {
+            return;
+        }
+        let cur_idx = self.ensure_active_session(mode);
+        if self.chat_sessions[cur_idx].messages.is_empty() {
+            return;
+        }
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let title = if mode == AiTab::Edit { "New Edit Session" } else { "New Chat" };
+        self.chat_sessions.push(ChatSession {
+            id,
+            title: title.into(),
+            mode,
+            messages: vec![],
+        });
+        self.set_active_session_id(mode, id);
+        self.persist_chat_sessions();
+    }
+
+    fn delete_ai_session(&mut self, id: u64) {
+        if self.chat_streaming && self.streaming_session_id == Some(id) {
+            return;
+        }
+        let Some(pos) = self.session_index_by_id(id) else {
+            return;
+        };
+        let mode = self.chat_sessions[pos].mode;
+        self.chat_sessions.remove(pos);
+        self.ensure_active_session(mode);
+        self.persist_chat_sessions();
+    }
+
+    fn persist_chat_sessions(&self) {
+        let Some(root) = &self.open_project_root else {
+            return;
+        };
+        let non_empty: Vec<&ChatSession> = self.chat_sessions.iter().filter(|s| !s.messages.is_empty()).collect();
+        let skip = non_empty.len().saturating_sub(20);
+        let sessions_json: Vec<Value> = non_empty[skip..]
+            .iter()
+            .map(|s| {
+                let msgs_json: Vec<Value> = s
+                    .messages
+                    .iter()
+                    .map(|m| {
+                        let changes_json: Vec<Value> = m
+                            .changes
+                            .iter()
+                            .map(|c| {
+                                let (st, err) = match &c.status {
+                                    ChangeStatus::Pending => ("pending", String::new()),
+                                    ChangeStatus::Applied => ("applied", String::new()),
+                                    ChangeStatus::Reverted => ("reverted", String::new()),
+                                    ChangeStatus::Failed(e) => ("failed", e.clone()),
+                                };
+                                json!({
+                                    "file": c.file,
+                                    "mode_label": c.mode_label,
+                                    "before": c.before,
+                                    "after": c.after,
+                                    "added": c.added,
+                                    "removed": c.removed,
+                                    "status": st,
+                                    "error": err,
+                                })
+                            })
+                            .collect();
+                        let compile_json = match &m.compile_status {
+                            Some(TurnCompileStatus::Success { ms }) => json!({"kind": "ok", "ms": ms}),
+                            Some(TurnCompileStatus::Failed { errors }) => json!({"kind": "err", "errors": errors}),
+                            _ => Value::Null,
+                        };
+                        json!({
+                            "role": m.role,
+                            "text": m.text,
+                            "thinking": m.thinking,
+                            "context_badge": m.context_badge,
+                            "is_auto": m.is_auto,
+                            "changes": changes_json,
+                            "compile_status": compile_json,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": s.id,
+                    "title": s.title,
+                    "mode": if s.mode == AiTab::Edit { "edit" } else { "chat" },
+                    "messages": msgs_json,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "active_chat_id": self.active_chat_id,
+            "active_edit_id": self.active_edit_id,
+            "sessions": sessions_json,
+        });
+        save_chat_sessions(root, &payload);
+    }
+
+    fn load_project_chat_sessions(&mut self) {
+        self.chat_sessions.clear();
+        self.active_chat_id = 0;
+        self.active_edit_id = 0;
+        self.next_session_id = 1;
+        self.agent_run = None;
+        self.streaming_session_id = None;
+        self.chat_streaming = false;
+        self.chat_rx = None;
+
+        if let Some(root) = &self.open_project_root {
+            if let Some(v) = load_chat_sessions(root) {
+                let mut max_id = 0u64;
+                if let Some(arr) = v["sessions"].as_array() {
+                    for s in arr {
+                        let id = s["id"].as_u64().unwrap_or(self.next_session_id).max(1);
+                        max_id = max_id.max(id);
+                        let mode = if s["mode"].as_str() == Some("edit") { AiTab::Edit } else { AiTab::Chat };
+                        let title = s["title"].as_str().unwrap_or("Chat").to_string();
+                        let mut messages = Vec::new();
+                        if let Some(marr) = s["messages"].as_array() {
+                            for m in marr {
+                                let mut changes = Vec::new();
+                                if let Some(carr) = m["changes"].as_array() {
+                                    for c in carr {
+                                        let status = match c["status"].as_str().unwrap_or("pending") {
+                                            "applied" => ChangeStatus::Applied,
+                                            "reverted" => ChangeStatus::Reverted,
+                                            "failed" => ChangeStatus::Failed(c["error"].as_str().unwrap_or("").into()),
+                                            _ => ChangeStatus::Pending,
+                                        };
+                                        let before = c["before"].as_str().map(|x| x.to_string());
+                                        let after: String = c["after"].as_str().unwrap_or("").into();
+                                        let diff_lines = if matches!(status, ChangeStatus::Failed(_)) {
+                                            vec![]
+                                        } else {
+                                            compute_line_diff(before.as_deref().unwrap_or(""), &after).2
+                                        };
+                                        changes.push(AppliedFileChange {
+                                            file: c["file"].as_str().unwrap_or("").into(),
+                                            mode_label: c["mode_label"].as_str().unwrap_or("Edit").into(),
+                                            before,
+                                            after,
+                                            added: c["added"].as_u64().unwrap_or(0) as usize,
+                                            removed: c["removed"].as_u64().unwrap_or(0) as usize,
+                                            diff_lines,
+                                            status,
+                                        });
+                                    }
+                                }
+                                let compile_status = match m["compile_status"]["kind"].as_str() {
+                                    Some("ok") => Some(TurnCompileStatus::Success {
+                                        ms: m["compile_status"]["ms"].as_u64().unwrap_or(0),
+                                    }),
+                                    Some("err") => Some(TurnCompileStatus::Failed {
+                                        errors: m["compile_status"]["errors"].as_u64().unwrap_or(0) as usize,
+                                    }),
+                                    _ => None,
+                                };
+                                messages.push(ChatMessage {
+                                    role: m["role"].as_str().unwrap_or("user").into(),
+                                    text: m["text"].as_str().unwrap_or("").into(),
+                                    thinking: m["thinking"].as_str().unwrap_or("").into(),
+                                    context_badge: m["context_badge"].as_str().unwrap_or("").into(),
+                                    is_auto: m["is_auto"].as_bool().unwrap_or(false),
+                                    changes,
+                                    compile_status,
+                                });
+                            }
+                        }
+                        self.chat_sessions.push(ChatSession { id, title, mode, messages });
+                    }
+                }
+                self.next_session_id = max_id + 1;
+                self.active_chat_id = v["active_chat_id"].as_u64().unwrap_or(0);
+                self.active_edit_id = v["active_edit_id"].as_u64().unwrap_or(0);
+            }
+        }
+        self.ensure_active_session(AiTab::Chat);
+        self.ensure_active_session(AiTab::Edit);
+    }
+
+    fn send_ai_turn(&mut self, ctx: &egui::Context, mode: AiTab, prompt: String, is_auto: bool, debug_pass: usize) {
+        let q = prompt.trim().to_string();
         if q.is_empty() || self.chat_streaming {
             return;
         }
@@ -685,29 +1205,121 @@ impl TexCraftApp {
             return;
         }
         self.save_current_file();
-        self.chat_input.clear();
-        self.chat_messages.push(ChatMessage {
+        let s_idx = self.ensure_active_session(mode);
+        let session_id = self.chat_sessions[s_idx].id;
+
+        if matches!(self.chat_sessions[s_idx].title.as_str(), "New Chat" | "New Edit Session") && !is_auto {
+            let short: String = q.lines().next().unwrap_or(&q).chars().take(36).collect();
+            self.chat_sessions[s_idx].title = if q.chars().count() > 36 {
+                format!("{short}...")
+            } else {
+                short
+            };
+        }
+
+        let sel_info = Self::selected_text_with_lines(&self.code_text, self.cursor_range);
+        let mut badge_parts = Vec::new();
+        if !self.current_file.is_empty() {
+            badge_parts.push(self.current_file.clone());
+        }
+        if let Some((l1, l2, _)) = &sel_info {
+            if l1 == l2 {
+                badge_parts.push(format!("L{l1}"));
+            } else {
+                badge_parts.push(format!("L{l1}-L{l2}"));
+            }
+        }
+        if !self.compile_errors.is_empty() {
+            badge_parts.push(format!("{} error(s)", self.compile_errors.len()));
+        }
+        let context_badge = badge_parts.join(" · ");
+
+        self.chat_sessions[s_idx].messages.push(ChatMessage {
             role: "user".into(),
             text: q.clone(),
             thinking: String::new(),
+            context_badge,
+            is_auto,
+            changes: vec![],
+            compile_status: None,
         });
-        self.chat_messages.push(ChatMessage {
+        self.chat_sessions[s_idx].messages.push(ChatMessage {
             role: "assistant".into(),
             text: String::new(),
             thinking: String::new(),
+            context_badge: String::new(),
+            is_auto,
+            changes: vec![],
+            compile_status: None,
         });
+        let assistant_msg_idx = self.chat_sessions[s_idx].messages.len() - 1;
 
         let (_, provider, model) = self.models[self.selected_model_idx].clone();
-        let mut msgs_json: Vec<Value> = self.chat_messages[..self.chat_messages.len() - 1]
+        let msg_slice = &self.chat_sessions[s_idx].messages[..assistant_msg_idx];
+        let mut msgs_json: Vec<Value> = msg_slice
             .iter()
-            .map(|m| json!({"role": m.role, "text": m.text}))
+            .enumerate()
+            .map(|(i, m)| {
+                let is_latest_user = i + 1 == msg_slice.len();
+                let mut content = m.text.clone();
+                if m.role == "assistant" && !is_latest_user && (content.len() > 3500 || !m.changes.is_empty()) {
+                    let clean = strip_edit_blocks_for_display(&content);
+                    let mut summary = if clean.is_empty() { "Applied code edits.".to_string() } else { clean };
+                    if !m.changes.is_empty() {
+                        let list: Vec<String> = m
+                            .changes
+                            .iter()
+                            .map(|c| {
+                                let st = match &c.status {
+                                    ChangeStatus::Applied => "Applied",
+                                    ChangeStatus::Pending => "Pending",
+                                    ChangeStatus::Reverted => "Reverted",
+                                    ChangeStatus::Failed(_) => "Failed",
+                                };
+                                format!("{} ({st})", c.file)
+                            })
+                            .collect();
+                        summary.push_str(&format!("\n[Files: {}]", list.join(", ")));
+                    }
+                    content = summary;
+                }
+                json!({"role": m.role, "text": content})
+            })
             .collect();
 
-        // Prepend current file + errors context to the latest user message
+        // Prepend active file, selection, error files, and compile log tail to latest user message
         if let Some(last) = msgs_json.last_mut() {
             let mut ctx_prefix = String::new();
-            if self.full_project_access && !self.current_file.is_empty() {
+            let include_active = mode == AiTab::Edit || self.full_project_access;
+            if include_active && !self.current_file.is_empty() {
                 ctx_prefix.push_str(&format!("<file name=\"{}\">\n{}\n</file>\n\n", self.current_file, self.code_text));
+            }
+            if include_active {
+                if let Some((l1, l2, sel_txt)) = &sel_info {
+                    ctx_prefix.push_str(&format!(
+                        "<selection file=\"{}\" lines=\"{l1}-{l2}\">\n{sel_txt}\n</selection>\n\n",
+                        self.current_file
+                    ));
+                }
+            }
+            if mode == AiTab::Edit && !self.full_project_access && !self.compile_errors.is_empty() {
+                if let Some(root) = &self.open_project_root {
+                    let mut seen = BTreeSet::new();
+                    if !self.current_file.is_empty() {
+                        seen.insert(self.current_file.clone());
+                    }
+                    for e in &self.compile_errors {
+                        if let Some(rel) = self.files.iter().find(|f| !e.file.is_empty() && f.ends_with(&e.file)) {
+                            if seen.insert(rel.clone()) {
+                                if let Ok(p) = safe_path(root, rel) {
+                                    if let Ok(txt) = fs::read_to_string(p) {
+                                        ctx_prefix.push_str(&format!("<file name=\"{rel}\">\n{txt}\n</file>\n\n"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if !self.compile_errors.is_empty() {
                 ctx_prefix.push_str("<compile_errors>\n");
@@ -715,15 +1327,25 @@ impl TexCraftApp {
                     ctx_prefix.push_str(&format!("{}:{}: {}\n", e.file, e.line, e.msg));
                 }
                 ctx_prefix.push_str("</compile_errors>\n\n");
+                if !self.compile_log.is_empty() {
+                    let skip = self.compile_log.len().saturating_sub(3500);
+                    let start = self.compile_log.char_indices().map(|(i, _)| i).find(|&i| i >= skip).unwrap_or(0);
+                    ctx_prefix.push_str(&format!(
+                        "<compile_log_tail>\n{}\n</compile_log_tail>\n\n",
+                        &self.compile_log[start..]
+                    ));
+                }
             }
             if !ctx_prefix.is_empty() {
-                last["text"] = json!(format!("{ctx_prefix}User Question:\n{q}"));
+                let hdr = if mode == AiTab::Edit { "User Request:" } else { "User Question:" };
+                last["text"] = json!(format!("{ctx_prefix}{hdr}\n{q}"));
             }
         }
 
         let mut body = json!({
             "provider": provider,
             "model": model,
+            "mode": if mode == AiTab::Edit { "agent" } else { "chat" },
             "question": q,
             "messages": msgs_json,
         });
@@ -736,9 +1358,24 @@ impl TexCraftApp {
         let (tx, rx) = mpsc::channel();
         self.chat_rx = Some(rx);
         self.chat_streaming = true;
+        self.streaming_session_id = Some(session_id);
         self.chat_cancel.store(false, Ordering::SeqCst);
+        if mode == AiTab::Edit {
+            self.agent_run = Some(AgentRunState {
+                session_id,
+                assistant_msg_idx,
+                auto_apply: self.ai_auto_apply,
+                auto_debug: self.ai_auto_debug && self.ai_auto_apply,
+                debug_pass,
+                max_debug_passes: 3,
+                awaiting_compile: false,
+            });
+        } else {
+            self.agent_run = None;
+        }
         let cancel = self.chat_cancel.clone();
         let proj = self.open_project.clone().unwrap_or_default();
+        let action_lbl = if mode == AiTab::Edit { "AI edit chat" } else { "AI chat" };
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
@@ -756,10 +1393,274 @@ impl TexCraftApp {
                 Ok(())
             };
             let res = chat_stream(&body, &mut emit);
-            log_event(&proj, "AI chat", res.is_ok(), &q);
+            log_event(&proj, action_lbl, res.is_ok(), &q);
             let _ = tx.send(ChatEvent::Done(res));
             ctx_clone.request_repaint();
         });
+    }
+
+    fn finalize_ai_turn(&mut self, ctx: &egui::Context, session_id: u64) {
+        let Some(s_idx) = self.session_index_by_id(session_id) else {
+            self.agent_run = None;
+            return;
+        };
+        let Some(msg_idx) = self.chat_sessions[s_idx].messages.len().checked_sub(1) else {
+            self.agent_run = None;
+            return;
+        };
+        let reply_text = self.chat_sessions[s_idx].messages[msg_idx].text.clone();
+        let actions = parse_ai_actions(&reply_text);
+        if actions.is_empty() {
+            self.agent_run = None;
+            return;
+        }
+
+        // Group sequential actions per file in first-seen order
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: BTreeMap<String, Vec<crate::backend::AiFileAction>> = BTreeMap::new();
+        for act in actions {
+            if !grouped.contains_key(&act.file) {
+                order.push(act.file.clone());
+            }
+            grouped.entry(act.file.clone()).or_default().push(act);
+        }
+
+        let root = self.open_project_root.clone();
+        let mut changes: Vec<AppliedFileChange> = Vec::new();
+        let mut patch_errs: Vec<String> = Vec::new();
+
+        for file in order {
+            let file_acts = grouped.remove(&file).unwrap_or_default();
+            let before = if self.current_file == file {
+                Some(self.code_text.clone())
+            } else if let Some(r) = &root {
+                safe_path(r, &file).ok().and_then(|p| fs::read_to_string(p).ok())
+            } else {
+                None
+            };
+            let mut cur = before.clone();
+            let mut all_replace = true;
+            let mut err_msg: Option<String> = None;
+
+            for act in &file_acts {
+                if matches!(act.kind, AiEditKind::FullFile(_)) {
+                    all_replace = false;
+                }
+                match apply_ai_action_to_text(cur.as_deref(), act) {
+                    Ok(next) => cur = Some(next),
+                    Err(e) => {
+                        err_msg = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            let after = cur.unwrap_or_default();
+            let mode_label = if before.is_none() {
+                "New"
+            } else if all_replace {
+                "Patch"
+            } else {
+                "Rewrite"
+            }
+            .to_string();
+
+            if let Some(e) = err_msg {
+                patch_errs.push(format!("{file}: {e}"));
+                changes.push(AppliedFileChange {
+                    file,
+                    mode_label,
+                    before,
+                    after,
+                    added: 0,
+                    removed: 0,
+                    diff_lines: vec![],
+                    status: ChangeStatus::Failed(e),
+                });
+            } else {
+                let (added, removed, diff_lines) = compute_line_diff(before.as_deref().unwrap_or(""), &after);
+                changes.push(AppliedFileChange {
+                    file,
+                    mode_label,
+                    before,
+                    after,
+                    added,
+                    removed,
+                    diff_lines,
+                    status: ChangeStatus::Pending,
+                });
+            }
+        }
+
+        self.chat_sessions[s_idx].messages[msg_idx].changes = changes;
+
+        let should_auto_apply = self
+            .agent_run
+            .as_ref()
+            .is_some_and(|r| r.session_id == session_id && r.assistant_msg_idx == msg_idx && r.auto_apply);
+
+        if should_auto_apply {
+            let count = self.chat_sessions[s_idx].messages[msg_idx].changes.len();
+            let mut applied_any = 0usize;
+            for c_idx in 0..count {
+                let is_pending = self.chat_sessions[s_idx].messages[msg_idx].changes[c_idx].status == ChangeStatus::Pending;
+                if is_pending {
+                    let (file, after) = {
+                        let c = &self.chat_sessions[s_idx].messages[msg_idx].changes[c_idx];
+                        (c.file.clone(), c.after.clone())
+                    };
+                    match self.apply_file_edit(&file, &after) {
+                        Ok(()) => {
+                            self.chat_sessions[s_idx].messages[msg_idx].changes[c_idx].status = ChangeStatus::Applied;
+                            applied_any += 1;
+                        }
+                        Err(e) => {
+                            patch_errs.push(format!("{file}: {e}"));
+                            self.chat_sessions[s_idx].messages[msg_idx].changes[c_idx].status = ChangeStatus::Failed(e);
+                        }
+                    }
+                }
+            }
+
+            if !patch_errs.is_empty() {
+                if let Some(run) = self.agent_run.as_ref() {
+                    if run.auto_debug && run.debug_pass < run.max_debug_passes {
+                        let next_pass = run.debug_pass + 1;
+                        let err_summary = patch_errs.join("\n");
+                        self.set_status("AI patch mismatch — asking agent to retry cleanly", true);
+                        self.send_ai_turn(
+                            ctx,
+                            AiTab::Edit,
+                            format!(
+                                "The following edit(s) failed to apply:\n{err_summary}\n\nPlease inspect the exact current file content above and emit a corrected <replace> (with exact matching lines) or full <edit> block."
+                            ),
+                            true,
+                            next_pass,
+                        );
+                        return;
+                    }
+                }
+            }
+
+            if applied_any > 0 {
+                self.set_status(format!("AI updated {applied_any} file(s), compiling..."), false);
+                self.chat_sessions[s_idx].messages[msg_idx].compile_status = Some(TurnCompileStatus::Compiling);
+                if let Some(run) = &mut self.agent_run {
+                    run.awaiting_compile = true;
+                }
+                self.trigger_compile();
+            } else {
+                self.agent_run = None;
+            }
+        } else {
+            self.agent_run = None;
+        }
+    }
+
+    fn apply_change(&mut self, session_id: u64, msg_idx: usize, change_idx: usize) {
+        let Some(s_idx) = self.session_index_by_id(session_id) else { return };
+        let Some((file, after)) = self
+            .chat_sessions
+            .get(s_idx)
+            .and_then(|s| s.messages.get(msg_idx))
+            .and_then(|m| m.changes.get(change_idx))
+            .map(|c| (c.file.clone(), c.after.clone()))
+        else {
+            return;
+        };
+        match self.apply_file_edit(&file, &after) {
+            Ok(()) => {
+                self.chat_sessions[s_idx].messages[msg_idx].changes[change_idx].status = ChangeStatus::Applied;
+                self.set_status(format!("Applied AI edit to {file}"), false);
+                self.persist_chat_sessions();
+            }
+            Err(e) => {
+                self.chat_sessions[s_idx].messages[msg_idx].changes[change_idx].status = ChangeStatus::Failed(e.clone());
+                self.set_status(format!("Failed editing {file}: {e}"), true);
+            }
+        }
+    }
+
+    fn revert_change(&mut self, session_id: u64, msg_idx: usize, change_idx: usize) {
+        let Some(s_idx) = self.session_index_by_id(session_id) else { return };
+        let Some((file, before)) = self
+            .chat_sessions
+            .get(s_idx)
+            .and_then(|s| s.messages.get(msg_idx))
+            .and_then(|m| m.changes.get(change_idx))
+            .map(|c| (c.file.clone(), c.before.clone()))
+        else {
+            return;
+        };
+        let res = match before {
+            Some(old_txt) => self.apply_file_edit(&file, &old_txt),
+            None => self.remove_new_file(&file),
+        };
+        match res {
+            Ok(()) => {
+                self.chat_sessions[s_idx].messages[msg_idx].changes[change_idx].status = ChangeStatus::Reverted;
+                self.set_status(format!("Reverted {file}"), false);
+                self.persist_chat_sessions();
+            }
+            Err(e) => {
+                self.set_status(format!("Failed reverting {file}: {e}"), true);
+            }
+        }
+    }
+
+    fn apply_turn_pending(&mut self, session_id: u64, msg_idx: usize, recompile_after: bool) {
+        let Some(s_idx) = self.session_index_by_id(session_id) else { return };
+        let Some(count) = self.chat_sessions.get(s_idx).and_then(|s| s.messages.get(msg_idx)).map(|m| m.changes.len()) else {
+            return;
+        };
+        let mut applied = 0usize;
+        for c_idx in 0..count {
+            let actionable = matches!(
+                self.chat_sessions[s_idx].messages[msg_idx].changes[c_idx].status,
+                ChangeStatus::Pending | ChangeStatus::Reverted
+            );
+            if actionable {
+                self.apply_change(session_id, msg_idx, c_idx);
+                if self.chat_sessions[s_idx].messages[msg_idx].changes[c_idx].status == ChangeStatus::Applied {
+                    applied += 1;
+                }
+            }
+        }
+        if applied > 0 {
+            self.set_status(format!("Applied {applied} file edit(s)"), false);
+            if recompile_after {
+                self.chat_sessions[s_idx].messages[msg_idx].compile_status = Some(TurnCompileStatus::Compiling);
+                self.agent_run = Some(AgentRunState {
+                    session_id,
+                    assistant_msg_idx: msg_idx,
+                    auto_apply: false,
+                    auto_debug: false,
+                    debug_pass: 0,
+                    max_debug_passes: 0,
+                    awaiting_compile: true,
+                });
+                self.trigger_compile();
+            }
+        }
+    }
+
+    fn revert_turn(&mut self, session_id: u64, msg_idx: usize) {
+        let Some(s_idx) = self.session_index_by_id(session_id) else { return };
+        let Some(count) = self.chat_sessions.get(s_idx).and_then(|s| s.messages.get(msg_idx)).map(|m| m.changes.len()) else {
+            return;
+        };
+        let mut reverted = 0usize;
+        for c_idx in 0..count {
+            if self.chat_sessions[s_idx].messages[msg_idx].changes[c_idx].status == ChangeStatus::Applied {
+                self.revert_change(session_id, msg_idx, c_idx);
+                if self.chat_sessions[s_idx].messages[msg_idx].changes[c_idx].status == ChangeStatus::Reverted {
+                    reverted += 1;
+                }
+            }
+        }
+        if reverted > 0 {
+            self.set_status(format!("Reverted {reverted} file(s)"), false);
+        }
     }
 
     fn start_ai_edit(&mut self, ctx: &egui::Context, instruction: String, recompile_after: bool) {
@@ -827,7 +1728,7 @@ impl TexCraftApp {
         );
         if r.changed() {
             let v = self.ai_autofix;
-            ui.data_mut(|d| d.insert_persisted(egui::Id::new(AUTOFIX_ID), v));
+            ui.data_mut(|d| d.insert_persisted(egui::Id::unique(AUTOFIX_ID), v));
         }
     }
 
@@ -875,40 +1776,50 @@ impl TexCraftApp {
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         // Poll streaming chat
+        let mut completed_stream: Option<(u64, Result<Value, String>)> = None;
         if let Some(rx) = &self.chat_rx {
-            let mut finished = false;
+            let sid = self.streaming_session_id.unwrap_or(0);
+            let s_idx_opt = self.session_index_by_id(sid);
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     ChatEvent::Thinking(t) => {
-                        if let Some(last) = self.chat_messages.last_mut() {
+                        if let Some(last) = s_idx_opt.and_then(|i| self.chat_sessions[i].messages.last_mut()) {
                             last.thinking.push_str(&t);
                         }
                     }
                     ChatEvent::Text(t) => {
-                        if let Some(last) = self.chat_messages.last_mut() {
+                        if let Some(last) = s_idx_opt.and_then(|i| self.chat_sessions[i].messages.last_mut()) {
                             last.text.push_str(&t);
                         }
                     }
                     ChatEvent::Done(res) => {
-                        finished = true;
-                        if let Err(e) = res {
-                            if e != "Stopped" {
-                                if let Some(last) = self.chat_messages.last_mut() {
-                                    if last.text.is_empty() {
-                                        last.text = format!("Error: {e}");
-                                    } else {
-                                        last.text.push_str(&format!("\n\n[Error: {e}]"));
-                                    }
-                                }
+                        completed_stream = Some((sid, res));
+                    }
+                }
+            }
+        }
+        if let Some((sid, res)) = completed_stream {
+            self.chat_streaming = false;
+            self.chat_rx = None;
+            self.streaming_session_id = None;
+            match res {
+                Ok(_) => {
+                    self.finalize_ai_turn(ctx, sid);
+                }
+                Err(e) => {
+                    self.agent_run = None;
+                    if e != "Stopped" {
+                        if let Some(last) = self.session_index_by_id(sid).and_then(|i| self.chat_sessions[i].messages.last_mut()) {
+                            if last.text.is_empty() {
+                                last.text = format!("Error: {e}");
+                            } else {
+                                last.text.push_str(&format!("\n\n[Error: {e}]"));
                             }
                         }
                     }
                 }
             }
-            if finished {
-                self.chat_streaming = false;
-                self.chat_rx = None;
-            }
+            self.persist_chat_sessions();
         }
 
         // Poll background jobs
@@ -916,6 +1827,7 @@ impl TexCraftApp {
             match res {
                 BgResult::Compiled { ok, pdf, log, errors, ms } => {
                     self.compiling = false;
+                    self.has_compiled = true;
                     self.compile_log = log;
                     self.compile_errors = errors;
                     self.refresh_project_files();
@@ -926,13 +1838,48 @@ impl TexCraftApp {
                             self.preview_image = None;
                             self.load_pdf(ctx, &p);
                         }
+                        if let Some(run) = self.agent_run.take() {
+                            if run.awaiting_compile {
+                                if let Some(msg) = self
+                                    .session_index_by_id(run.session_id)
+                                    .and_then(|i| self.chat_sessions[i].messages.get_mut(run.assistant_msg_idx))
+                                {
+                                    msg.compile_status = Some(TurnCompileStatus::Success { ms });
+                                }
+                                self.persist_chat_sessions();
+                            }
+                        }
                     } else {
                         self.show_logs_drawer = true;
-                        self.set_status(
-                            format!("Compile failed ({} error(s))", self.compile_errors.len()),
-                            true,
-                        );
-                        self.maybe_autofix(ctx);
+                        let err_len = self.compile_errors.len();
+                        self.set_status(format!("Compile failed ({err_len} error(s))"), true);
+                        let mut handled_by_agent = false;
+                        if let Some(run) = self.agent_run.take() {
+                            if run.awaiting_compile {
+                                handled_by_agent = true;
+                                if let Some(msg) = self
+                                    .session_index_by_id(run.session_id)
+                                    .and_then(|i| self.chat_sessions[i].messages.get_mut(run.assistant_msg_idx))
+                                {
+                                    msg.compile_status = Some(TurnCompileStatus::Failed { errors: err_len });
+                                }
+                                if run.auto_debug && run.debug_pass < run.max_debug_passes && err_len > 0 {
+                                    self.send_ai_turn(
+                                        ctx,
+                                        AiTab::Edit,
+                                        format!(
+                                            "Compilation failed with {err_len} error(s) after the previous edit. Diagnose the remaining <compile_errors> and <compile_log_tail>, and patch the broken file(s)."
+                                        ),
+                                        true,
+                                        run.debug_pass + 1,
+                                    );
+                                }
+                                self.persist_chat_sessions();
+                            }
+                        }
+                        if !handled_by_agent {
+                            self.maybe_autofix(ctx);
+                        }
                     }
                 }
                 BgResult::PdfRendered { path, pages } => {
@@ -948,9 +1895,15 @@ impl TexCraftApp {
                                         rp.image,
                                         TextureOptions::LINEAR,
                                     );
-                                    (tex, rp.pt_width, rp.pt_height)
+                                    PdfPageView {
+                                        tex,
+                                        pt_width: rp.pt_width,
+                                        pt_height: rp.pt_height,
+                                        chars: rp.chars,
+                                    }
                                 })
                                 .collect();
+                            self.pdf_sel = None;
                         }
                         Err(e) => {
                             self.pdf_err = e;
@@ -976,7 +1929,14 @@ impl TexCraftApp {
                                 } else {
                                     self.set_status("AI proposed changes — review diff", false);
                                 }
-                                self.ai_diff_proposal = Some((self.code_text.clone(), cleaned, recompile_after));
+                                self.ai_diff_proposal = Some(DiffPreview::new(
+                                    self.current_file.clone(),
+                                    &self.code_text,
+                                    cleaned,
+                                    recompile_after,
+                                    false,
+                                    None,
+                                ));
                             }
                         }
                         Err(e) => {
@@ -1277,6 +2237,24 @@ impl TexCraftApp {
         self.edit_history_idx = 0;
         Ok(())
     }
+
+    fn remove_new_file(&mut self, rel_path: &str) -> Result<(), String> {
+        let root = self.open_project_root.clone().ok_or("No project open")?;
+        let p = safe_path(&root, rel_path)?;
+        if p.is_file() {
+            fs::remove_file(&p).map_err(|e| e.to_string())?;
+        }
+        if self.current_file == rel_path {
+            self.current_file.clear();
+            self.code_text.clear();
+            self.saved_text.clear();
+        }
+        if let Some(proj) = &self.open_project {
+            log_event(proj, "Revert AI new file", true, rel_path);
+        }
+        self.refresh_project_files();
+        Ok(())
+    }
 }
 
 impl eframe::App for TexCraftApp {
@@ -1361,6 +2339,22 @@ impl eframe::App for TexCraftApp {
                 toggle_comment(&mut self.code_text, self.cursor_range);
                 self.last_edit_time = Some(Instant::now());
             }
+            if let Some((pidx, a, b)) = self.pdf_sel {
+                let copy_pdf = !ctx.egui_wants_keyboard_input()
+                    && ctx.input(|i| {
+                        i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                            || (i.modifiers.command && i.key_pressed(Key::C))
+                    });
+                if copy_pdf {
+                    if let Some(page) = self.pdf_pages.get(pidx) {
+                        let txt = extract_selected_pdf_text(&page.chars, a, b);
+                        if !txt.is_empty() {
+                            ctx.copy_text(txt);
+                            self.set_status("Copied PDF text", false);
+                        }
+                    }
+                }
+            }
         }
 
         // Live Google Drive auto-sync every 12s when enabled
@@ -1392,9 +2386,10 @@ impl eframe::App for TexCraftApp {
             .exact_size(38.0)
             .show(ui, |ui| self.ui_top_bar(ui, &ctx, pal));
 
-        // Bottom Status Bar (Glass)
+        // Bottom Status Bar (Compact Glass Footer)
         egui::Panel::bottom("status_bar")
-            .frame(pal.glass_panel_frame(Margin::symmetric(12, 3)))
+            .frame(pal.glass_panel_frame(Margin::symmetric(10, 1)))
+            .exact_size(20.0)
             .show(ui, |ui| self.ui_status_bar(ui, pal));
 
         if self.show_login {
@@ -1461,7 +2456,6 @@ impl TexCraftApp {
             }
             ui.add_space(2.0);
 
-            let menus_end;
             let prev_spacing_x = ui.spacing().item_spacing.x;
             ui.spacing_mut().item_spacing.x = 2.0;
             top_menu_button(ui, pal, "File", |ui| {
@@ -1631,6 +2625,17 @@ impl TexCraftApp {
                                 self.wrap_pkg("amsmath", "\n\\begin{equation}\n", "\n\\end{equation}\n");
                                 ui.close();
                             }
+                            if ui.button("Aligned equations").clicked() {
+                                self.wrap_pkg("amsmath", "\n\\begin{align}\n", "\n\\end{align}\n");
+                                ui.close();
+                            }
+                            ui.separator();
+                            ui.menu_button("Structures  (Fraction, Root, Matrix...)", |ui| {
+                                self.ui_math_structures_menu(ui, pal);
+                            });
+                            ui.menu_button("Pre-built Formulas & Equations", |ui| {
+                                self.ui_math_formulas_menu(ui, pal);
+                            });
                         });
                         if ui.button("Symbol...").clicked() {
                             self.show_symbols_dlg = true;
@@ -1739,7 +2744,7 @@ impl TexCraftApp {
                                 if ui.selectable_label((self.text_scale - v).abs() < 0.01, lbl).clicked() {
                                     self.text_scale = v;
                                     install_fonts(ctx, v);
-                                    ui.data_mut(|d| d.insert_persisted(egui::Id::new(TEXT_SCALE_ID), v));
+                                    ui.data_mut(|d| d.insert_persisted(egui::Id::unique(TEXT_SCALE_ID), v));
                                     ui.close();
                                 }
                             }
@@ -1748,7 +2753,7 @@ impl TexCraftApp {
                             for (lbl, v) in ICON_SIZES {
                                 if ui.selectable_label((self.icon_scale - v).abs() < 0.01, lbl).clicked() {
                                     self.icon_scale = v;
-                                    ui.data_mut(|d| d.insert_persisted(egui::Id::new(ICON_SCALE_ID), v));
+                                    ui.data_mut(|d| d.insert_persisted(egui::Id::unique(ICON_SCALE_ID), v));
                                     ui.close();
                                 }
                             }
@@ -1826,11 +2831,9 @@ impl TexCraftApp {
                         self.show_profile_dlg = true;
                         ui.close();
                     }
-                    if self.open_project.is_some() {
-                        if ui.button("Toggle AI Panel  (Ctrl+Shift+L)").clicked() {
-                            self.show_ai_drawer = !self.show_ai_drawer;
-                            ui.close();
-                        }
+                    if self.open_project.is_some() && ui.button("Toggle AI Panel  (Ctrl+Shift+L)").clicked() {
+                        self.show_ai_drawer = !self.show_ai_drawer;
+                        ui.close();
                     }
                 });
 
@@ -1846,7 +2849,7 @@ impl TexCraftApp {
                         ui.close();
                     }
                 });
-            menus_end = ui.cursor().min.x;
+            let menus_end = ui.cursor().min.x;
             ui.spacing_mut().item_spacing.x = prev_spacing_x;
 
             // Right side: window controls, then project quick actions; the gap left over is the drag area.
@@ -1867,33 +2870,39 @@ impl TexCraftApp {
                 ui.add_space(6.0);
 
                 if self.open_project.is_some() {
-                    if self.compiling || self.pdf_rendering {
-                        self.paint_logo_loader(ui, 16.0 * self.icon_scale, "", pal);
-                    }
-                    let recompile_lbl = if self.compiling { "Compiling..." } else { "Recompile" };
-                    let recompile_btn = egui::Button::new(RichText::new(recompile_lbl).color(Color32::WHITE).size(12.0))
+                    let compile_lbl = if self.compiling {
+                        "Compiling"
+                    } else if self.has_compiled {
+                        "Recompile"
+                    } else {
+                        "Compile"
+                    };
+                    let recompile_btn = egui::Button::new(RichText::new(compile_lbl).color(Color32::WHITE).size(12.0))
                         .fill(pal.green)
-                        .stroke(Stroke::NONE);
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8));
                     if ui.add_enabled(!self.compiling, recompile_btn).on_hover_text("Ctrl+Enter").clicked() {
                         self.trigger_compile();
                     }
-                    ui.separator();
-                    for (m, lbl) in [(ViewMode::Pdf, "PDF"), (ViewMode::Split, "Split"), (ViewMode::Code, "Code")] {
-                        if pop_bar_button(ui, pal, lbl, 12.0, self.view_mode == m, pal.text).clicked() {
-                            self.view_mode = m;
-                        }
-                    }
-                    ui.separator();
+                    // Redesigned Apple-Intelligence-style AI button positioned right next to Recompile
                     {
-                        let ai_bg = if self.show_ai_drawer {
-                            Color32::from_rgb(124, 58, 237)
+                        let ai_busy = self.chat_streaming || self.agent_run.is_some();
+                        let active_t = apple_anim(ctx, "anim_ai_btn", self.show_ai_drawer, 0.18);
+                        let off_bg = if pal.is_dark {
+                            Color32::from_rgba_unmultiplied(124, 58, 237, 46)
                         } else {
-                            Color32::from_rgb(139, 92, 246).gamma_multiply(0.22)
+                            Color32::from_rgba_unmultiplied(124, 58, 237, 26)
                         };
-                        let ai_fg = if self.show_ai_drawer { Color32::WHITE } else { pal.accent };
-                        let ai_border = Color32::from_rgb(139, 92, 246).gamma_multiply(0.65);
-                        let galley = ui.painter().layout_no_wrap("✦ AI".to_string(), FontId::proportional(12.0), ai_fg);
-                        let sz = galley.size() + Vec2::new(14.0, 6.0);
+                        let on_bg = Color32::from_rgb(124, 58, 237);
+                        let ai_bg = lerp_color(off_bg, on_bg, active_t);
+                        let off_fg = if pal.is_dark { Color32::from_rgb(196, 181, 253) } else { Color32::from_rgb(109, 40, 217) };
+                        let ai_fg = lerp_color(off_fg, Color32::WHITE, active_t);
+                        let ai_border = Color32::from_rgb(139, 92, 246).gamma_multiply(0.45 + 0.5 * active_t);
+
+                        let galley = ui.painter().layout_no_wrap("AI".to_string(), FontId::proportional(12.0), ai_fg);
+                        let icon_w = 13.0;
+                        let gap = 5.0;
+                        let sz = Vec2::new(icon_w + gap + galley.size().x + 18.0, (galley.size().y + 7.0).max(24.0));
                         let (rect, resp) = ui.allocate_exact_size(sz, Sense::click());
                         let pop = ui.ctx().animate_bool_responsive(resp.id.with("ai_pop"), resp.hovered());
                         if resp.hovered() {
@@ -1901,17 +2910,35 @@ impl TexCraftApp {
                         }
                         if ui.is_rect_visible(rect) {
                             let lift = -1.5 * pop;
-                            if pop > 0.01 {
-                                ui.painter().rect_filled(rect.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(6), Color32::from_black_alpha((32.0 * pop) as u8));
+                            let pill = rect.translate(Vec2::new(0.0, lift));
+                            if pop > 0.01 || ai_busy {
+                                let glow_a = if ai_busy {
+                                    let pulse = ((ui.input(|i| i.time) * 3.2).sin() as f32 * 0.5 + 0.5) * 0.6 + 0.4;
+                                    ui.ctx().request_repaint();
+                                    (55.0 * pulse) as u8
+                                } else {
+                                    (28.0 * pop) as u8
+                                };
+                                ui.painter().rect_filled(rect.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(11), Color32::from_black_alpha(glow_a));
                             }
-                            ui.painter().rect(rect.translate(Vec2::new(0.0, lift)), CornerRadius::same(6), ai_bg, Stroke::new(1.0, ai_border), egui::StrokeKind::Inside);
-                            let tpos = rect.translate(Vec2::new(0.0, lift)).center() - galley.size() * 0.5;
+                            ui.painter().rect(pill, CornerRadius::same(11), ai_bg, Stroke::new(1.0, ai_border), egui::StrokeKind::Inside);
+                            let total_inner = icon_w + gap + galley.size().x;
+                            let left_x = pill.center().x - total_inner * 0.5;
+                            paint_sparkle_icon(ui.painter(), egui::pos2(left_x + icon_w * 0.5, pill.center().y), 6.2, ai_fg);
+                            let tpos = egui::pos2(left_x + icon_w + gap, pill.center().y - galley.size().y * 0.5);
                             ui.painter().galley(tpos, galley, ai_fg);
                         }
-                        if resp.on_hover_text("Ctrl+Shift+L").clicked() {
+                        if resp.on_hover_text("AI Assistant & Debugger (Ctrl+Shift+L)").clicked() {
                             self.show_ai_drawer = !self.show_ai_drawer;
                         }
                     }
+                    ui.add_space(6.0);
+                    for (m, lbl) in [(ViewMode::Pdf, "PDF"), (ViewMode::Split, "Split"), (ViewMode::Code, "Code")] {
+                        if pop_bar_button(ui, pal, lbl, 12.0, self.view_mode == m, pal.text).clicked() {
+                            self.view_mode = m;
+                        }
+                    }
+                    ui.add_space(6.0);
                     if pop_bar_button(ui, pal, "History", 12.0, self.show_edit_history, pal.text).on_hover_text("Edit History").clicked() {
                         self.show_edit_history = !self.show_edit_history;
                         self.edit_history_idx = 0;
@@ -1924,7 +2951,7 @@ impl TexCraftApp {
                 // Leftover space: drag to move, double-click to maximize, centred window title.
                 let rect = egui::Rect::from_x_y_ranges(menus_end + 4.0..=ui.min_rect().left() - 4.0, bar.y_range());
                 if rect.width() > 8.0 {
-                    let resp = ui.interact(rect, egui::Id::new("title_drag"), Sense::click_and_drag());
+                    let resp = ui.interact(rect, egui::Id::unique("title_drag"), Sense::click_and_drag());
                     if resp.double_clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                     } else if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -2061,7 +3088,7 @@ impl TexCraftApp {
                             }
                         } else if ui.add(egui::Button::new(RichText::new("Continue without signing in").size(12.5).color(pal.muted)).frame(false)).clicked() {
                             self.show_login = false;
-                            ui.data_mut(|d| d.insert_persisted(egui::Id::new(LOGIN_SKIPPED), true));
+                            ui.data_mut(|d| d.insert_persisted(egui::Id::unique(LOGIN_SKIPPED), true));
                         }
                         ui.add_space(6.0);
                         ui.label(RichText::new("Keys and sign-in tokens stay on this computer.").size(11.0).color(pal.muted));
@@ -2071,27 +3098,29 @@ impl TexCraftApp {
     }
 
     fn ui_status_bar(&mut self, ui: &mut Ui, pal: ThemePalette) {
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
             let color = if self.status_is_err { pal.red } else { pal.muted };
-            ui.label(RichText::new(&self.status_msg).size(12.0).color(color));
+            ui.add(egui::Label::new(RichText::new(&self.status_msg).size(10.5).color(color)).truncate());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 ui.hyperlink_to(
-                    RichText::new("github.com/ahammedzihadkhan").size(12.0).color(pal.accent),
+                    RichText::new("github.com/ahammedzihadkhan").size(10.5).color(pal.accent),
                     "https://github.com/ahammedzihadkhan",
                 );
-                ui.label(RichText::new("Made by Ahammed Zihad Khan ·").size(12.0).color(pal.muted));
+                ui.label(RichText::new("Made by Ahammed Zihad Khan ·").size(10.5).color(pal.muted));
                 ui.separator();
                 if self.open_project.is_some() && !self.current_file.is_empty() {
                     let char_idx = self.cursor_range.map(|(a, _)| a).unwrap_or(0);
                     let (ln, col) = line_col_of_char(&self.code_text, char_idx);
-                    ui.label(RichText::new(format!("Ln {ln}, Col {col}")).size(12.0).color(pal.muted));
+                    ui.label(RichText::new(format!("Ln {ln}, Col {col}")).size(10.5).color(pal.muted));
                     ui.separator();
                     let dirty = self.code_text != self.saved_text;
                     let save_lbl = if dirty { "Unsaved" } else { "Saved" };
                     let save_col = if dirty { pal.amber } else { pal.green };
-                    ui.label(RichText::new(save_lbl).size(12.0).color(save_col));
+                    ui.label(RichText::new(save_lbl).size(10.5).color(save_col));
                 } else {
-                    ui.label(RichText::new(&self.compiler_desc).size(12.0).color(pal.muted));
+                    ui.label(RichText::new(&self.compiler_desc).size(10.5).color(pal.muted));
                 }
             });
         });
@@ -2099,12 +3128,12 @@ impl TexCraftApp {
 
     fn ui_home(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
         // View/sort prefs live in egui's persisted memory, so they survive restarts like Explorer's.
-        let prefs_id = egui::Id::new("home_view_prefs");
+        let prefs_id = egui::Id::unique("home_view_prefs");
         let (mut tiles, mut sort_key, mut asc): (bool, u8, bool) =
             ui.data_mut(|d| *d.get_persisted_mut_or(prefs_id, (false, SORT_DATE, false)));
         let mut to_open: Option<String> = None;
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
-            ui.memory_mut(|m| m.request_focus(egui::Id::new(("search_box", HOME_SEARCH_HINT))));
+            ui.memory_mut(|m| m.request_focus(egui::Id::unique(("search_box", HOME_SEARCH_HINT))));
         }
 
         ui.vertical(|ui| {
@@ -2285,7 +3314,7 @@ impl TexCraftApp {
                 let (hrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
                 for k in [SORT_NAME, SORT_DATE, SORT_BUILDS] {
                     let col = list_col(hrect, k as usize);
-                    let r = ui.interact(col, egui::Id::new(("home_col", k)), Sense::click());
+                    let r = ui.interact(col, egui::Id::unique(("home_col", k)), Sense::click());
                     let mut txt = sort_label(k).to_string();
                     if sort_key == k {
                         txt.push_str(if asc { "  ▲" } else { "  ▼" });
@@ -2342,7 +3371,7 @@ impl TexCraftApp {
                     self.pinned.insert(name.to_string());
                 }
                 let list: Vec<String> = self.pinned.iter().cloned().collect();
-                ui.data_mut(|d| d.insert_persisted(egui::Id::new(PINNED_ID), list));
+                ui.data_mut(|d| d.insert_persisted(egui::Id::unique(PINNED_ID), list));
                 ui.close();
             }
             if ui.button("Open folder in File Explorer").clicked() {
@@ -2374,7 +3403,7 @@ impl TexCraftApp {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), (20.0 * s + 22.0).max(44.0)), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open project {name}")));
         let hovered = ui.rect_contains_pointer(rect) || resp.context_menu_opened(); // not resp.hovered(): the Delete button on top would steal it
-        Self::paint_item_card(ui, pal, rect, egui::Id::new(("proj_row", name)), hovered, 10.0);
+        Self::paint_item_card(ui, pal, rect, egui::Id::unique(("proj_row", name)), hovered, 10.0);
         let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0 + 8.0 * s, rect.center().y), Vec2::new(16.0, 20.0) * s);
         paint_file_icon(ui.painter(), icon, pal.accent, None);
         // Child ui: placing labels/buttons with put must not move the parent layout cursor.
@@ -2399,7 +3428,7 @@ impl TexCraftApp {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open project {name}")));
         let hovered = ui.rect_contains_pointer(rect) || resp.context_menu_opened(); // not resp.hovered(): the Delete button on top would steal it
-        Self::paint_item_card(ui, pal, rect, egui::Id::new(("proj_tile", name)), hovered, 12.0);
+        Self::paint_item_card(ui, pal, rect, egui::Id::unique(("proj_tile", name)), hovered, 12.0);
 
         let thumb_rect = egui::Rect::from_min_size(rect.min + Vec2::splat(8.0), Vec2::new(rect.width() - 16.0, 150.0 * self.icon_scale));
         match self.thumbnail(ctx, name) {
@@ -2459,24 +3488,46 @@ impl TexCraftApp {
     }
 
     fn ui_workspace(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
-        // Left Sidebar: File Tree & PDF History
-        if self.show_files_drawer {
-            egui::Panel::left("files_panel")
-                .resizable(true)
-                .default_size(220.0)
-                .size_range(140.0..=360.0)
-                .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }))
-                .show(ui, |ui| self.ui_file_tree(ui, ctx, pal));
+        // Left Sidebar: File Tree & PDF History (Apple-style smooth ease-out drawer)
+        let files_t = apple_anim(ctx, "anim_files_drawer", self.show_files_drawer, 0.22);
+        if files_t > 0.01 {
+            let cur_w = (self.files_panel_w * files_t).max(1.0);
+            let mut panel = egui::Panel::left("files_panel")
+                .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }));
+            panel = if files_t >= 0.99 {
+                panel.resizable(true).default_size(self.files_panel_w).size_range(150.0..=360.0)
+            } else {
+                panel.resizable(false).exact_size(cur_w)
+            };
+            let resp = panel.show(ui, |ui| {
+                if files_t > 0.25 {
+                    self.ui_file_tree(ui, ctx, pal);
+                }
+            });
+            if files_t >= 0.99 {
+                self.files_panel_w = resp.response.rect.width().clamp(150.0, 360.0);
+            }
         }
 
-        // Right AI Drawer
-        if self.show_ai_drawer {
-            egui::Panel::right("ai_panel")
-                .resizable(true)
-                .default_size(340.0)
-                .size_range(220.0..=520.0)
-                .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }))
-                .show(ui, |ui| self.ui_ai_panel(ui, ctx, pal));
+        // Right AI Drawer (Apple-style smooth ease-out drawer)
+        let ai_t = apple_anim(ctx, "anim_ai_drawer", self.show_ai_drawer, 0.22);
+        if ai_t > 0.01 {
+            let cur_w = (self.ai_panel_w * ai_t).max(1.0);
+            let mut panel = egui::Panel::right("ai_panel")
+                .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }));
+            panel = if ai_t >= 0.99 {
+                panel.resizable(true).default_size(self.ai_panel_w).size_range(220.0..=520.0)
+            } else {
+                panel.resizable(false).exact_size(cur_w)
+            };
+            let resp = panel.show(ui, |ui| {
+                if ai_t > 0.25 {
+                    self.ui_ai_panel(ui, ctx, pal);
+                }
+            });
+            if ai_t >= 0.99 {
+                self.ai_panel_w = resp.response.rect.width().clamp(220.0, 520.0);
+            }
         }
 
         // Formatting Toolbar under top bar (Glass)
@@ -2566,13 +3617,11 @@ impl TexCraftApp {
             }
         }
 
-        let mut clicked_file: Option<String> = None;
-        let mut rename_req: Option<String> = None;
-        let mut delete_req: Option<String> = None;
+        let mut row_req: Option<FileRowReq> = None;
 
         ScrollArea::vertical().id_salt("file_tree_scroll").auto_shrink([false, false]).show(ui, |ui| {
             for f in &root_files {
-                self.render_file_row(ui, pal, f, f, &mut clicked_file, &mut rename_req, &mut delete_req);
+                self.render_file_row(ui, pal, f, f, &mut row_req);
             }
 
             for (dir, items) in &folders {
@@ -2580,6 +3629,7 @@ impl TexCraftApp {
                 let resp = ui.horizontal(|ui| {
                     let (rect, chev_resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
                     paint_chevron(ui, rect, !collapsed, pal.muted);
+                    paint_folder_icon(ui, pal, !collapsed);
                     let lbl_resp = ui.selectable_label(false, RichText::new(dir).strong().size(13.0).color(pal.text));
                     chev_resp.clicked() || lbl_resp.clicked()
                 });
@@ -2594,7 +3644,7 @@ impl TexCraftApp {
                     ui.indent(dir, |ui| {
                         for f in items {
                             let short = f.strip_prefix(&format!("{dir}/")).unwrap_or(f);
-                            self.render_file_row(ui, pal, f, short, &mut clicked_file, &mut rename_req, &mut delete_req);
+                            self.render_file_row(ui, pal, f, short, &mut row_req);
                         }
                     });
                 }
@@ -2603,66 +3653,196 @@ impl TexCraftApp {
             if !self.pdf_history.is_empty() {
                 ui.add_space(14.0);
                 ui.separator();
-                ui.label(RichText::new("PDF HISTORY").strong().size(11.0).color(pal.muted));
+                let total_bytes: u64 = self.pdf_history.iter().map(|(_, _, sz)| *sz).sum();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PDF HISTORY").strong().size(11.0).color(pal.muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(format_bytes(total_bytes)).size(10.5).color(pal.muted));
+                    });
+                });
+
+                let mut delete_batch: Vec<String> = Vec::new();
+                if !self.selected_pdf_history.is_empty() {
+                    let sel_bytes: u64 = self
+                        .pdf_history
+                        .iter()
+                        .filter(|(n, _, _)| self.selected_pdf_history.contains(n))
+                        .map(|(_, _, sz)| *sz)
+                        .sum();
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let del_lbl = format!("Delete ({} · {})", self.selected_pdf_history.len(), format_bytes(sel_bytes));
+                        let del_btn = egui::Button::new(RichText::new(del_lbl).size(11.0).color(Color32::WHITE)).fill(pal.red);
+                        if ui.add(del_btn).clicked() {
+                            delete_batch = self.selected_pdf_history.iter().cloned().collect();
+                        }
+                        if ui.small_button("All").on_hover_text("Select all cached PDFs").clicked() {
+                            self.selected_pdf_history = self.pdf_history.iter().map(|(n, _, _)| n.clone()).collect();
+                        }
+                        if ui.small_button("Clear").on_hover_text("Clear selection").clicked() {
+                            self.selected_pdf_history.clear();
+                        }
+                    });
+                }
+
                 ui.add_space(4.0);
-                for (name, ts) in self.pdf_history.clone() {
+                let hist_items = self.pdf_history.clone();
+                let select_mode = !self.selected_pdf_history.is_empty();
+                for (name, ts, size) in &hist_items {
                     let rel = format!(".history/{name}");
-                    if ui.selectable_label(self.current_pdf_rel.as_deref() == Some(&rel), RichText::new(format!("{} ({})", name, format_rel_time(ts))).size(12.0)).clicked() {
-                        self.load_pdf(ctx, &rel);
+                    let is_active = self.current_pdf_rel.as_deref() == Some(&rel);
+                    let is_selected = self.selected_pdf_history.contains(name);
+                    ui.horizontal(|ui| {
+                        if select_mode {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let mut checked = is_selected;
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    self.selected_pdf_history.insert(name.clone());
+                                } else {
+                                    self.selected_pdf_history.remove(name);
+                                }
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(format_bytes(*size)).size(10.0).color(pal.muted));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let row_w = ui.available_width().max(40.0);
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 20.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if ui.is_rect_visible(rect) {
+                                    if is_selected {
+                                        ui.painter().rect_filled(rect, CornerRadius::same(4), pal.accent.gamma_multiply(0.18));
+                                        ui.painter().rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, pal.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+                                    } else if is_active || resp.hovered() {
+                                        let bg = if is_active { pal.surface_hover } else { pal.surface };
+                                        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+                                    }
+                                    let short = strip_history_ts(name);
+                                    let lbl = format!("{short} ({})", format_rel_time(*ts));
+                                    let tcol = if is_selected { pal.accent } else if is_active { pal.text } else { pal.muted };
+                                    let inner = rect.shrink2(Vec2::new(5.0, 2.0));
+                                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                                    put_left(&mut child, inner, egui::Label::new(RichText::new(lbl).size(11.5).color(tcol)).truncate().selectable(false));
+                                }
+                                let hover = if select_mode {
+                                    format!("{name} · click to toggle selection · right-click for actions")
+                                } else {
+                                    format!("{name} · right-click to select or delete")
+                                };
+                                let resp = resp.on_hover_text(hover);
+                                if resp.clicked() {
+                                    if select_mode {
+                                        if is_selected {
+                                            self.selected_pdf_history.remove(name);
+                                        } else {
+                                            self.selected_pdf_history.insert(name.clone());
+                                        }
+                                    } else {
+                                        self.load_pdf(ctx, &rel);
+                                    }
+                                }
+                                resp.context_menu(|ui| {
+                                    if select_mode && ui.button("Open PDF").clicked() {
+                                        self.load_pdf(ctx, &rel);
+                                        ui.close();
+                                    }
+                                    let sel_lbl = if is_selected { "Deselect" } else { "Select" };
+                                    if ui.button(sel_lbl).clicked() {
+                                        if is_selected {
+                                            self.selected_pdf_history.remove(name);
+                                        } else {
+                                            self.selected_pdf_history.insert(name.clone());
+                                        }
+                                        ui.close();
+                                    }
+                                    if ui.button("Select All").clicked() {
+                                        self.selected_pdf_history = hist_items.iter().map(|(n, _, _)| n.clone()).collect();
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button(RichText::new("Delete").color(pal.red)).clicked() {
+                                        delete_batch.push(name.clone());
+                                        ui.close();
+                                    }
+                                    if !self.selected_pdf_history.is_empty() {
+                                        let sel_bytes: u64 = hist_items
+                                            .iter()
+                                            .filter(|(n, _, _)| self.selected_pdf_history.contains(n))
+                                            .map(|(_, _, sz)| *sz)
+                                            .sum();
+                                        let batch_lbl = format!("Delete Selected ({} · {})", self.selected_pdf_history.len(), format_bytes(sel_bytes));
+                                        if ui.button(RichText::new(batch_lbl).color(pal.red)).clicked() {
+                                            delete_batch = self.selected_pdf_history.iter().cloned().collect();
+                                            ui.close();
+                                        }
+                                        if ui.button("Clear Selection").clicked() {
+                                            self.selected_pdf_history.clear();
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    });
+                }
+
+                if !delete_batch.is_empty() {
+                    if let Some(root) = self.open_project_root.clone() {
+                        match delete_history_files(&root, &delete_batch) {
+                            Ok((cnt, freed)) => {
+                                if let Some(cur) = &self.current_pdf_rel {
+                                    if delete_batch.iter().any(|n| cur == &format!(".history/{n}")) {
+                                        self.current_pdf_rel = None;
+                                        self.pdf_pages.clear();
+                                        self.pdf_sel = None;
+                                    }
+                                }
+                                for n in &delete_batch {
+                                    self.selected_pdf_history.remove(n);
+                                }
+                                self.refresh_project_files();
+                                self.set_status(format!("Freed {} ({cnt} cached PDF(s) deleted)", format_bytes(freed)), false);
+                            }
+                            Err(e) => self.set_status(e, true),
+                        }
                     }
                 }
             }
         });
 
-        if let Some(f) = clicked_file {
-            self.open_file(ctx, &f);
-        }
-        if let Some(f) = rename_req {
-            self.rename_file_target = Some(f.clone());
-            self.rename_file_input = f;
-        }
-        if let Some(f) = delete_req {
-            self.confirm_delete_file = Some(f);
+        match row_req {
+            Some(FileRowReq::Open(f)) => self.open_file(ctx, &f),
+            Some(FileRowReq::Rename(f)) => {
+                self.rename_file_target = Some(f.clone());
+                self.rename_file_input = f;
+            }
+            Some(FileRowReq::Delete(f)) => self.confirm_delete_file = Some(f),
+            None => {}
         }
     }
 
-    fn render_file_row(
-        &self,
-        ui: &mut Ui,
-        pal: ThemePalette,
-        full_rel: &str,
-        label: &str,
-        clicked: &mut Option<String>,
-        rename_req: &mut Option<String>,
-        delete_req: &mut Option<String>,
-    ) {
+    fn render_file_row(&self, ui: &mut Ui, pal: ThemePalette, full_rel: &str, label: &str, req: &mut Option<FileRowReq>) {
         let selected = self.current_file == full_rel;
-        let badge = file_badge_label(full_rel);
-        let badge_col = match badge {
-            "TEX" => pal.accent,
-            "BIB" => pal.amber,
-            "IMG" => pal.green,
-            "PDF" => pal.red,
-            _ => pal.muted,
-        };
-        let row = ui.horizontal(|ui| {
-            paint_doc_badge(ui, badge_col, badge);
+        ui.horizontal(|ui| {
+            paint_file_type_icon(ui, pal, full_rel);
             let resp = ui.selectable_label(selected, RichText::new(label).size(13.0));
             if resp.clicked() {
-                *clicked = Some(full_rel.to_string());
+                *req = Some(FileRowReq::Open(full_rel.to_string()));
             }
             resp.context_menu(|ui| {
                 if ui.button("Rename").clicked() {
-                    *rename_req = Some(full_rel.to_string());
+                    *req = Some(FileRowReq::Rename(full_rel.to_string()));
                     ui.close();
                 }
                 if ui.button(RichText::new("Delete").color(pal.red)).clicked() {
-                    *delete_req = Some(full_rel.to_string());
+                    *req = Some(FileRowReq::Delete(full_rel.to_string()));
                     ui.close();
                 }
             });
         });
-        let _ = row;
     }
 
     /// Wrap the selection (or insert at the cursor) like a Word formatting button: one undo step, cursor lands inside.
@@ -2692,6 +3872,72 @@ impl TexCraftApp {
         self.push_undo();
         let c = insert_at_cursor(&mut self.code_text, self.cursor_range, snippet);
         self.after_edit(c);
+    }
+
+    fn insert_snippet_pkgs(&mut self, pkgs: &[&str], snippet: &str) {
+        self.push_undo();
+        for pkg in pkgs {
+            let at = self.code_text.find("\\begin{document}").map(|b| self.code_text[..b].chars().count());
+            let old = self.code_text.chars().count();
+            ensure_package(&mut self.code_text, pkg);
+            let delta = self.code_text.chars().count() - old;
+            if let (Some(at), Some((a, b)), true) = (at, self.cursor_range, delta > 0) {
+                let sh = |x: usize| if x >= at { x + delta } else { x };
+                self.cursor_range = Some((sh(a), sh(b)));
+            }
+        }
+        let c = insert_at_cursor(&mut self.code_text, self.cursor_range, snippet);
+        self.after_edit(c);
+    }
+
+    fn insert_math_snippet(&mut self, pkgs: &[&str], latex: &str, display_block: bool, standalone_env: bool, auto_math: bool) {
+        if standalone_env || !auto_math {
+            self.insert_snippet_pkgs(pkgs, latex);
+            return;
+        }
+        let cursor = self
+            .cursor_range
+            .map(|(a, b)| a.min(b))
+            .unwrap_or_else(|| self.code_text.chars().count());
+        if is_in_math_mode(&self.code_text, cursor) {
+            self.insert_snippet_pkgs(pkgs, latex);
+        } else if display_block {
+            self.insert_snippet_pkgs(pkgs, &format!("\n\\[\n{latex}\n\\]\n"));
+        } else {
+            self.insert_snippet_pkgs(pkgs, &format!("${latex}$"));
+        }
+    }
+
+    fn ui_math_structures_menu(&mut self, ui: &mut Ui, pal: ThemePalette) {
+        ui.set_min_width(250.0);
+        ScrollArea::vertical().id_salt("menu_math_structs").max_height(360.0).show(ui, |ui| {
+            for (gi, grp) in MATH_STRUCTURE_GROUPS.iter().enumerate() {
+                if gi > 0 {
+                    ui.separator();
+                }
+                ui.label(RichText::new(*grp).size(10.5).strong().color(pal.muted));
+                for t in MATH_STRUCTURES.iter().filter(|t| t.group == *grp) {
+                    if ui.button(t.label).on_hover_text(t.latex).clicked() {
+                        self.insert_math_snippet(t.pkgs, t.latex, t.display_block, t.standalone_env, true);
+                        ui.close();
+                    }
+                }
+            }
+        });
+    }
+
+    fn ui_math_formulas_menu(&mut self, ui: &mut Ui, pal: ThemePalette) {
+        ui.set_min_width(270.0);
+        ScrollArea::vertical().id_salt("menu_math_formulas").max_height(360.0).show(ui, |ui| {
+            ui.label(RichText::new("PRE-BUILT EQUATIONS & FORMULAS").size(10.5).strong().color(pal.muted));
+            for t in MATH_FORMULAS {
+                let tip = format!("{}\n{}", t.preview, t.latex);
+                if ui.button(t.label).on_hover_text(tip).clicked() {
+                    self.insert_math_snippet(t.pkgs, t.latex, t.display_block, t.standalone_env, true);
+                    ui.close();
+                }
+            }
+        });
     }
 
     fn after_edit(&mut self, cursor: usize) {
@@ -2736,7 +3982,7 @@ impl TexCraftApp {
         let avail_w = ui.available_width();
         match self.ribbon_tab {
             0 => {
-                let single_row = avail_w >= 860.0;
+                let single_row = avail_w >= 760.0;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ribbon_group(ui, pal, "Undo", |ui| {
@@ -2849,7 +4095,17 @@ impl TexCraftApp {
                         if ui.button("Aligned").on_hover_text("Multi-line aligned equations").clicked() {
                             self.wrap_pkg("amsmath", "\n\\begin{align}\n", "\n\\end{align}\n");
                         }
-                        if ui.button("Symbols").clicked() {
+                        ui.menu_button("Structure  ▼", |ui| {
+                            self.ui_math_structures_menu(ui, pal);
+                        })
+                        .response
+                        .on_hover_text("Insert fraction, root, integral, matrix, cases...");
+                        ui.menu_button("Formula  ▼", |ui| {
+                            self.ui_math_formulas_menu(ui, pal);
+                        })
+                        .response
+                        .on_hover_text("Insert pre-built math equations & formulas");
+                        if ui.button("Symbols").on_hover_text("Open Symbols, Structures & Formulas picker").clicked() {
                             self.show_symbols_dlg = true;
                         }
                     });
@@ -2905,18 +4161,81 @@ impl TexCraftApp {
 
     fn ui_paragraph_group(&mut self, ui: &mut Ui, pal: ThemePalette) {
         ribbon_group(ui, pal, "Paragraph", |ui| {
-            if pop_bar_button(ui, pal, "• List", 12.0, false, pal.text).on_hover_text("Bulleted list").clicked() {
-                self.insert_snippet("\\begin{itemize}\n  \\item \n\\end{itemize}\n");
-            }
-            if pop_bar_button(ui, pal, "1. List", 12.0, false, pal.text).on_hover_text("Numbered list").clicked() {
-                self.insert_snippet("\\begin{enumerate}\n  \\item \n\\end{enumerate}\n");
-            }
-            for (lbl, tip, env) in [("Left", "Align left (Ctrl+L)", "flushleft"), ("Center", "Center (Ctrl+E)", "center"), ("Right", "Align right (Ctrl+R)", "flushright")] {
-                if pop_bar_button(ui, pal, lbl, 12.0, false, pal.text).on_hover_text(tip).clicked() {
-                    self.wrap(&format!("\n\\begin{{{env}}}\n"), &format!("\n\\end{{{env}}}\n"));
+            ui.menu_button("List  ▼", |ui| {
+                if ui.button("•  Bulleted list (itemize)").clicked() {
+                    self.insert_snippet("\\begin{itemize}\n  \\item \n\\end{itemize}\n");
+                    ui.close();
                 }
-            }
-            if pop_bar_button(ui, pal, "% Comment", 12.0, false, pal.text).on_hover_text("Toggle comment (Ctrl+/)").clicked() {
+                if ui.button("1.  Numbered list (enumerate)").clicked() {
+                    self.insert_snippet("\\begin{enumerate}\n  \\item \n\\end{enumerate}\n");
+                    ui.close();
+                }
+                if ui.button("a)  Lettered list (a, b, c)").clicked() {
+                    self.insert_snippet_pkgs(&["enumitem"], "\\begin{enumerate}[label=(\\alph*)]\n  \\item \n\\end{enumerate}\n");
+                    ui.close();
+                }
+                if ui.button("i.  Roman numerals (i, ii, iii)").clicked() {
+                    self.insert_snippet_pkgs(&["enumitem"], "\\begin{enumerate}[label=(\\roman*)]\n  \\item \n\\end{enumerate}\n");
+                    ui.close();
+                }
+                if ui.button("—  Dash bullets").clicked() {
+                    self.insert_snippet_pkgs(&["enumitem"], "\\begin{itemize}[label=--]\n  \\item \n\\end{itemize}\n");
+                    ui.close();
+                }
+                if ui.button("→  Arrow bullets").clicked() {
+                    self.insert_snippet_pkgs(&["enumitem"], "\\begin{itemize}[label=$\\rightarrow$]\n  \\item \n\\end{itemize}\n");
+                    ui.close();
+                }
+                if ui.button("Checklist (checkboxes)").clicked() {
+                    self.insert_snippet_pkgs(&["enumitem", "amssymb"], "\\begin{itemize}[label=$\\square$]\n  \\item \n\\end{itemize}\n");
+                    ui.close();
+                }
+                if ui.button("Description list (Term)").clicked() {
+                    self.insert_snippet("\\begin{description}\n  \\item[Term] Description\n\\end{description}\n");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("+  Add \\item").clicked() {
+                    self.insert_snippet("\n  \\item ");
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Align  ▼", |ui| {
+                for (lbl, env) in [
+                    ("Align Left   (Ctrl+L)", "flushleft"),
+                    ("Center   (Ctrl+E)", "center"),
+                    ("Align Right   (Ctrl+R)", "flushright"),
+                ] {
+                    if ui.button(lbl).clicked() {
+                        self.wrap(&format!("\n\\begin{{{env}}}\n"), &format!("\n\\end{{{env}}}\n"));
+                        ui.close();
+                    }
+                }
+                if ui.button("Justify").clicked() {
+                    self.wrap_pkg("ragged2e", "\n\\begin{justify}\n", "\n\\end{justify}\n");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Block Quote").clicked() {
+                    self.wrap("\n\\begin{quote}\n", "\n\\end{quote}\n");
+                    ui.close();
+                }
+                if ui.button("Indent").clicked() {
+                    self.push_undo();
+                    indent_selection(&mut self.code_text, self.cursor_range, true);
+                    self.last_edit_time = Some(Instant::now());
+                    ui.close();
+                }
+                if ui.button("Outdent").clicked() {
+                    self.push_undo();
+                    indent_selection(&mut self.code_text, self.cursor_range, false);
+                    self.last_edit_time = Some(Instant::now());
+                    ui.close();
+                }
+            });
+
+            if ui.button("% Comment").on_hover_text("Toggle comment (Ctrl+/)").clicked() {
                 self.push_undo();
                 toggle_comment(&mut self.code_text, self.cursor_range);
                 self.last_edit_time = Some(Instant::now());
@@ -2969,6 +4288,16 @@ impl TexCraftApp {
             self.last_edit_time = Some(Instant::now());
             ui.close();
         }
+        if !self.pdf_pages.is_empty() {
+            ui.separator();
+            if ui.button("Jump to PDF").clicked() {
+                let char_idx = self.cursor_range.map(|(a, _)| a).unwrap_or(0);
+                let (ln, _) = line_col_of_char(&self.code_text, char_idx);
+                let ctx = ui.ctx().clone();
+                self.jump_code_to_pdf(&ctx, ln);
+                ui.close();
+            }
+        }
     }
 
     fn ui_code_pane(&mut self, ui: &mut Ui, pal: ThemePalette) {
@@ -2988,8 +4317,8 @@ impl TexCraftApp {
             ui.separator();
 
             // AI diff proposal banner if active
-            if let Some((orig, prop, recompile_after)) = self.ai_diff_proposal.clone() {
-                self.ui_diff_overlay(ui, pal, &orig, &prop, recompile_after);
+            if let Some(preview) = self.ai_diff_proposal.clone() {
+                self.ui_diff_overlay(ui, pal, &preview);
                 return;
             }
 
@@ -3001,27 +4330,40 @@ impl TexCraftApp {
             }
 
             let line_count = self.code_text.lines().count().max(1);
-            let err_lines: BTreeSet<usize> = self
+            let mut err_lines_vec: Vec<usize> = self
                 .compile_errors
                 .iter()
                 .filter(|e| e.file.is_empty() || self.current_file.ends_with(&e.file))
                 .map(|e| e.line)
                 .collect();
+            err_lines_vec.sort_unstable();
+            err_lines_vec.dedup();
+            if line_count != self.gutter_cache_lines || err_lines_vec != self.gutter_cache_errs {
+                self.gutter_cache_text.clear();
+                self.gutter_cache_text.reserve(line_count * 5);
+                for ln in 1..=line_count {
+                    if err_lines_vec.binary_search(&ln).is_ok() {
+                        let _ = writeln!(self.gutter_cache_text, "!{ln:>3}");
+                    } else {
+                        let _ = writeln!(self.gutter_cache_text, "{ln:>4}");
+                    }
+                }
+                self.gutter_cache_lines = line_count;
+                self.gutter_cache_errs = err_lines_vec;
+            }
 
-            ScrollArea::vertical().id_salt("code_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            let mut code_sa = ScrollArea::vertical().id_salt("code_scroll").auto_shrink([false, false]);
+            if let Some(ln) = self.code_scroll_to_line.take() {
+                let target_y = ((ln.saturating_sub(1) as f32) * 18.0 - 140.0).max(0.0);
+                code_sa = code_sa.vertical_scroll_offset(target_y);
+            }
+            let mut jump_to_pdf_ln: Option<usize> = None;
+            code_sa.show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     // Line number gutter
-                    let mut gutter = String::new();
-                    for ln in 1..=line_count {
-                        if err_lines.contains(&ln) {
-                            gutter.push_str(&format!("!{ln:>3}\n"));
-                        } else {
-                            gutter.push_str(&format!("{ln:>4}\n"));
-                        }
-                    }
                     ui.add(
                         egui::Label::new(
-                            RichText::new(gutter)
+                            RichText::new(&self.gutter_cache_text)
                                 .font(FontId::monospace(13.5))
                                 .color(pal.muted),
                         )
@@ -3035,7 +4377,10 @@ impl TexCraftApp {
                         ui.fonts_mut(|f| f.layout_job(job))
                     };
 
-                    let prev_text = self.code_text.clone();
+                    let may_edit = ui.input(|i| {
+                        i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Key { pressed: true, .. }))
+                    });
+                    let prev_text = may_edit.then(|| self.code_text.clone());
                     let avail_w = ui.available_width().max(200.0);
                     let output = TextEdit::multiline(&mut self.code_text)
                         .id_source("latex_code_editor")
@@ -3047,10 +4392,35 @@ impl TexCraftApp {
                         .layouter(&mut layouter)
                         .show(ui);
 
+                    if let Some((fln, t0)) = self.code_flash_line {
+                        let elapsed = t0.elapsed().as_secs_f32();
+                        if elapsed < 1.8 {
+                            let alpha = (1.0 - elapsed / 1.8).powi(2);
+                            let cidx = char_of_line(&self.code_text, fln);
+                            let row_r = output.galley.pos_from_cursor(egui::text::CCursor::new(cidx));
+                            let top_y = output.galley_pos.y + row_r.top();
+                            let h = row_r.height().max(18.0);
+                            let hi_rect = egui::Rect::from_min_size(
+                                egui::pos2(output.response.rect.left() - 2.0, top_y),
+                                Vec2::new(avail_w, h),
+                            );
+                            ui.painter().rect_filled(hi_rect, CornerRadius::same(4), pal.accent.gamma_multiply(0.24 * alpha));
+                            ui.ctx().request_repaint();
+                        } else {
+                            self.code_flash_line = None;
+                        }
+                    }
+
                     if let Some(range) = output.cursor_range {
                         let a: usize = range.primary.index.into();
                         let b: usize = range.secondary.index.into();
                         self.cursor_range = Some((a, b));
+                    }
+
+                    if output.response.double_clicked() && !self.pdf_pages.is_empty() {
+                        let char_idx = self.cursor_range.map(|(a, _)| a).unwrap_or(0);
+                        let (ln, _) = line_col_of_char(&self.code_text, char_idx);
+                        jump_to_pdf_ln = Some(ln);
                     }
 
                     let target = self.jump_to_line.take().map(|ln| char_of_line(&self.code_text, ln)).or(self.pending_cursor.take());
@@ -3065,11 +4435,12 @@ impl TexCraftApp {
                     if output.response.changed() {
                         // Group a typing burst into one undo step, like Word: snapshot when a burst starts
                         // (after a 1s pause, or every 5s of continuous typing).
+                        let prev_snapshot = prev_text.unwrap_or_else(|| self.saved_text.clone());
                         let now = Instant::now();
-                        let new_burst = self.last_typing.map_or(true, |(start, last)| last.elapsed().as_secs_f32() > 1.0 || start.elapsed().as_secs_f32() > 5.0);
+                        let new_burst = self.last_typing.is_none_or(|(start, last)| last.elapsed().as_secs_f32() > 1.0 || start.elapsed().as_secs_f32() > 5.0);
                         if new_burst {
-                            if self.undo_stack.last().map(|s| s.as_str()) != Some(prev_text.as_str()) {
-                                self.undo_stack.push(prev_text);
+                            if self.undo_stack.last().map(|s| s.as_str()) != Some(prev_snapshot.as_str()) {
+                                self.undo_stack.push(prev_snapshot);
                                 if self.undo_stack.len() > 100 {
                                     self.undo_stack.remove(0);
                                 }
@@ -3085,50 +4456,91 @@ impl TexCraftApp {
                     output.response.context_menu(|ui| self.editor_context_menu(ui));
                 });
             });
+            if let Some(ln) = jump_to_pdf_ln {
+                let ctx = ui.ctx().clone();
+                self.jump_code_to_pdf(&ctx, ln);
+            }
         });
     }
 
-    fn ui_diff_overlay(&mut self, ui: &mut Ui, pal: ThemePalette, orig: &str, prop: &str, recompile_after: bool) {
+    fn ui_diff_overlay(&mut self, ui: &mut Ui, pal: ThemePalette, preview: &DiffPreview) {
+        let (added, removed, diff_lines) = (preview.added, preview.removed, &preview.diff_lines);
+        let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Proposed AI Changes").strong().color(pal.accent));
+            let hdr = if preview.read_only {
+                format!("Applied Diff: {}", preview.file)
+            } else {
+                format!("Proposed Changes: {}", preview.file)
+            };
+            ui.label(RichText::new(hdr).strong().color(pal.accent));
+            ui.label(RichText::new(format!("+{added}")).size(12.0).color(pal.green));
+            ui.label(RichText::new(format!("-{removed}")).size(12.0).color(pal.red));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Discard").clicked() {
-                    self.ai_diff_proposal = None;
-                }
-                let acc_btn = egui::Button::new(RichText::new("Accept Changes").color(Color32::WHITE)).fill(pal.green);
-                if ui.add(acc_btn).clicked() {
-                    self.push_undo();
-                    self.code_text = prop.to_string();
-                    self.save_current_file();
-                    self.ai_diff_proposal = None;
-                    if recompile_after {
-                        self.trigger_compile();
+                if preview.read_only {
+                    if ui.button("Close Diff").clicked() {
+                        self.ai_diff_proposal = None;
+                    }
+                    if !preview.file.is_empty() && ui.button("Open File").clicked() {
+                        self.ai_diff_proposal = None;
+                        self.open_file(&ctx, &preview.file);
+                    }
+                } else {
+                    if ui.button("Discard").clicked() {
+                        self.ai_diff_proposal = None;
+                    }
+                    let acc_btn = egui::Button::new(RichText::new("Accept Changes").color(Color32::WHITE)).fill(pal.green);
+                    if ui.add(acc_btn).clicked() {
+                        let target = if preview.file.is_empty() {
+                            self.current_file.clone()
+                        } else {
+                            preview.file.clone()
+                        };
+                        if let Err(e) = self.apply_file_edit(&target, &preview.proposed) {
+                            self.set_status(format!("Failed applying edit: {e}"), true);
+                        } else {
+                            if let Some((sid, midx, cidx)) = preview.chat_ref {
+                                if let Some(s_idx) = self.session_index_by_id(sid) {
+                                    if let Some(chg) = self.chat_sessions[s_idx]
+                                        .messages
+                                        .get_mut(midx)
+                                        .and_then(|m| m.changes.get_mut(cidx))
+                                    {
+                                        chg.status = ChangeStatus::Applied;
+                                    }
+                                    self.persist_chat_sessions();
+                                }
+                            }
+                            self.ai_diff_proposal = None;
+                            if preview.recompile_after {
+                                self.trigger_compile();
+                            }
+                        }
                     }
                 }
             });
         });
         ui.separator();
 
-        let orig_lines: Vec<&str> = orig.lines().collect();
-        let prop_lines: Vec<&str> = prop.lines().collect();
-        let orig_set: BTreeSet<&str> = orig_lines.iter().copied().collect();
-        let prop_set: BTreeSet<&str> = prop_lines.iter().copied().collect();
-
-        ScrollArea::vertical().id_salt("diff_scroll").show(ui, |ui| {
-            for l in &orig_lines {
-                if !prop_set.contains(l) {
-                    Frame::new().fill(pal.diff_del_bg).show(ui, |ui| {
-                        ui.label(RichText::new(format!("- {l}")).font(FontId::monospace(12.5)).color(pal.red));
-                    });
-                }
+        ScrollArea::vertical().id_salt("diff_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            if diff_lines.is_empty() {
+                ui.label(RichText::new("No textual differences.").color(pal.muted));
+                return;
             }
-            ui.add_space(6.0);
-            for l in &prop_lines {
-                let bg = if orig_set.contains(l) { Color32::TRANSPARENT } else { pal.diff_add_bg };
-                let col = if orig_set.contains(l) { pal.text } else { pal.green };
-                let prefix = if orig_set.contains(l) { "  " } else { "+ " };
+            for dl in diff_lines {
+                let (bg, col, prefix) = match dl.kind {
+                    DiffLineKind::Added => (pal.diff_add_bg, pal.green, "+"),
+                    DiffLineKind::Removed => (pal.diff_del_bg, pal.red, "-"),
+                    DiffLineKind::Context => (Color32::TRANSPARENT, pal.text, " "),
+                };
+                let old_s = dl.old_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
+                let new_s = dl.new_line.map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
                 Frame::new().fill(bg).show(ui, |ui| {
-                    ui.label(RichText::new(format!("{prefix}{l}")).font(FontId::monospace(12.5)).color(col));
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("{old_s} {new_s} {prefix} {}", dl.text))
+                            .font(FontId::monospace(12.2))
+                            .color(col),
+                    );
                 });
             }
         });
@@ -3136,22 +4548,25 @@ impl TexCraftApp {
 
     fn ui_pdf_pane(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
         pal.glass_panel_frame(Margin { left: 4, right: 0, top: 6, bottom: 0 }).show(ui, |ui| {
-            // Preview header
+            // Preview header: right-to-left controls FIRST so long titles never overlap buttons
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
-                if let Some((img_name, _)) = &self.preview_image {
-                    paint_doc_badge(ui, pal.green, "IMG");
-                    ui.add(egui::Label::new(RichText::new(img_name).strong().size(13.0).color(pal.text)).truncate());
+                if let Some((img_name, _)) = self.preview_image.as_ref().map(|(n, _)| (n.clone(), ())) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(6.0);
-                        if pop_bar_button(ui, pal, "Close preview", 12.0, false, pal.text).clicked() {
+                        let close_btn = egui::Button::new(RichText::new("Close preview").size(12.0).color(pal.text))
+                            .fill(pal.glass_card_color())
+                            .stroke(Stroke::new(1.0, pal.glass_border_color()))
+                            .corner_radius(CornerRadius::same(6));
+                        if ui.add(close_btn).clicked() {
                             self.preview_image = None;
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            paint_file_type_icon(ui, pal, &img_name);
+                            ui.add(egui::Label::new(RichText::new(&img_name).strong().size(13.0).color(pal.text)).truncate());
+                        });
                     });
                 } else {
-                    paint_doc_badge(ui, pal.accent, "PDF");
-                    let pdf_title = self.current_pdf_rel.as_deref().unwrap_or("No PDF compiled yet");
-                    ui.add(egui::Label::new(RichText::new(pdf_title).strong().size(13.0).color(pal.text)).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(6.0);
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -3175,6 +4590,18 @@ impl TexCraftApp {
                             if pop_bar_button(ui, pal, "Download", 12.0, false, pal.text).on_hover_text("Download PDF").clicked() {
                                 self.download_current_pdf();
                             }
+                            if let Some((pidx, a, b)) = self.pdf_sel {
+                                let copy_hdr = pop_bar_button(ui, pal, "Copy", 12.0, true, pal.accent).on_hover_text("Copy selected PDF text (Ctrl+C)");
+                                if copy_hdr.clicked() {
+                                    if let Some(page) = self.pdf_pages.get(pidx) {
+                                        let txt = extract_selected_pdf_text(&page.chars, a, b);
+                                        if !txt.is_empty() {
+                                            ctx.copy_text(txt);
+                                            self.set_status("Copied PDF text", false);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         ui.separator();
                         Frame::new()
@@ -3194,12 +4621,17 @@ impl TexCraftApp {
                                     self.pdf_zoom = (self.pdf_zoom - 0.2).max(0.4);
                                 }
                             });
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let pdf_title = self.current_pdf_rel.as_deref().unwrap_or("No PDF compiled yet");
+                            paint_file_type_icon(ui, pal, ".pdf");
+                            ui.add(egui::Label::new(RichText::new(pdf_title).strong().size(13.0).color(pal.text)).truncate());
+                        });
                     });
                 }
             });
             ui.separator();
 
-            let logs_t = ctx.animate_bool_responsive(egui::Id::new("anim_logs_drawer"), self.show_logs_drawer);
+            let logs_t = apple_anim(ctx, "anim_logs_drawer", self.show_logs_drawer, 0.20);
             let logs_h = 170.0 * logs_t;
             let preview_h = (ui.available_height() - logs_h - 8.0).max(120.0);
 
@@ -3212,94 +4644,239 @@ impl TexCraftApp {
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
                         if let Some((_, tex)) = &self.preview_image {
-                    ScrollArea::both().show(ui, |ui| {
-                        let avail_w = ui.available_width().max(100.0);
-                        let sz = tex.size_vec2();
-                        let scale = (avail_w / sz.x).min(1.0);
-                        ui.image((tex.id(), sz * scale));
-                    });
-                } else if self.pdf_rendering || self.compiling {
-                    let top_pad = ((preview_h - 90.0) * 0.45).max(16.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(top_pad);
-                        let msg = if self.compiling { "Compiling LaTeX..." } else { "Rendering PDF..." };
-                        self.paint_logo_loader(ui, 44.0, msg, pal);
-                    });
-                } else if !self.pdf_err.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new(&self.pdf_err).color(pal.red));
-                    });
-                } else if self.pdf_pages.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new("Click Recompile (Ctrl+Enter) to build your PDF.").color(pal.muted));
-                    });
-                } else {
-                    let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    if ui.rect_contains_pointer(ui.max_rect()) && ctrl_held {
-                        let scroll_delta = ui.input_mut(|i| {
-                            let dy = i.smooth_scroll_delta.y;
-                            i.smooth_scroll_delta.y = 0.0;
-                            dy
-                        });
-                        if scroll_delta != 0.0 {
-                            self.pdf_zoom = (self.pdf_zoom + scroll_delta * 0.002).clamp(0.4, 3.0);
-                        }
-                    }
-                    let scroll_id = ui.make_persistent_id("pdf_scroll_area");
-                    let avail_w = (ui.available_width() - 4.0).max(100.0);
-                    let cur_disp_w = (avail_w * self.pdf_zoom).max(80.0);
-                    let prev_w_id = scroll_id.with("prev_disp_w");
-                    let prev_y_id = scroll_id.with("prev_scroll_y");
-                    let prev_disp_w = ui.data(|d| d.get_temp::<f32>(prev_w_id));
-                    let prev_scroll_y = ui.data(|d| d.get_temp::<f32>(prev_y_id)).unwrap_or(0.0);
-                    let mut sa = ScrollArea::both()
-                        .id_salt("pdf_scroll_area")
-                        .auto_shrink([false, false]);
-                    if let Some(old_w) = prev_disp_w {
-                        if (old_w - cur_disp_w).abs() > 0.5 && old_w > 0.0 && prev_scroll_y > 4.0 {
-                            sa = sa.vertical_scroll_offset(prev_scroll_y * (cur_disp_w / old_w));
-                        }
-                    }
-                    ui.data_mut(|d| d.insert_temp(prev_w_id, cur_disp_w));
+                            ScrollArea::both().show(ui, |ui| {
+                                let avail_w = ui.available_width().max(100.0);
+                                let sz = tex.size_vec2();
+                                let scale = (avail_w / sz.x).min(1.0);
+                                ui.image((tex.id(), sz * scale));
+                            });
+                        } else if self.pdf_rendering || self.compiling {
+                            let top_pad = ((preview_h - 90.0) * 0.45).max(16.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(top_pad);
+                                let msg = if self.compiling { "Compiling LaTeX..." } else { "Rendering PDF..." };
+                                self.paint_logo_loader(ui, 44.0, msg, pal);
+                            });
+                        } else if !self.pdf_err.is_empty() {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(RichText::new(&self.pdf_err).color(pal.red));
+                            });
+                        } else if self.pdf_pages.is_empty() {
+                            ui.centered_and_justified(|ui| {
+                                let act = if self.has_compiled { "Recompile" } else { "Compile" };
+                                ui.label(RichText::new(format!("Click {act} (Ctrl+Enter) to build your PDF.")).color(pal.muted));
+                            });
+                        } else {
+                            let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                            if ui.rect_contains_pointer(ui.max_rect()) && ctrl_held {
+                                let scroll_delta = ui.input_mut(|i| {
+                                    let dy = i.smooth_scroll_delta.y;
+                                    i.smooth_scroll_delta.y = 0.0;
+                                    dy
+                                });
+                                if scroll_delta != 0.0 {
+                                    self.pdf_zoom = (self.pdf_zoom + scroll_delta * 0.002).clamp(0.4, 3.0);
+                                }
+                            }
+                            let smooth_zoom = ctx.animate_value_with_time(egui::Id::unique("anim_pdf_zoom"), self.pdf_zoom, 0.14);
+                            let scroll_id = ui.make_persistent_id("pdf_scroll_area");
+                            let avail_w = (ui.available_width() - 4.0).max(100.0);
+                            let cur_disp_w = (avail_w * smooth_zoom).max(80.0);
+                            let prev_w_id = scroll_id.with("prev_disp_w");
+                            let prev_y_id = scroll_id.with("prev_scroll_y");
+                            let prev_disp_w = ui.data(|d| d.get_temp::<f32>(prev_w_id));
+                            let prev_scroll_y = ui.data(|d| d.get_temp::<f32>(prev_y_id)).unwrap_or(0.0);
+                            let mut sa = ScrollArea::both()
+                                .id_salt("pdf_scroll_area")
+                                .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL | egui::scroll_area::ScrollSource::SCROLL_BAR)
+                                .auto_shrink([false, false]);
+                            if let Some((target_page, pt_y)) = self.pdf_scroll_to.take() {
+                                let mut offset_y = 0.0f32;
+                                for (i, p) in self.pdf_pages.iter().enumerate() {
+                                    let px_sz = p.tex.size_vec2();
+                                    let disp_h = cur_disp_w * (px_sz.y / px_sz.x.max(1.0));
+                                    if i < target_page {
+                                        offset_y += disp_h + 4.0;
+                                    } else {
+                                        let sy = disp_h / p.pt_height.max(1.0);
+                                        offset_y += pt_y * sy;
+                                        break;
+                                    }
+                                }
+                                sa = sa.vertical_scroll_offset((offset_y - preview_h * 0.35).max(0.0));
+                            } else if let Some(old_w) = prev_disp_w {
+                                if (old_w - cur_disp_w).abs() > 0.5 && old_w > 0.0 && prev_scroll_y > 4.0 {
+                                    sa = sa.vertical_scroll_offset(prev_scroll_y * (cur_disp_w / old_w));
+                                }
+                            }
+                            ui.data_mut(|d| d.insert_temp(prev_w_id, cur_disp_w));
 
-                    sa.show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        let cur_scroll_y = (ui.clip_rect().top() - ui.cursor().top()).max(0.0);
-                        ui.data_mut(|d| d.insert_temp(prev_y_id, cur_scroll_y));
-                        let pages_meta: Vec<(egui::TextureId, Vec2, f32, f32)> = self
-                            .pdf_pages
-                            .iter()
-                            .map(|(t, pw, ph)| (t.id(), t.size_vec2(), *pw, *ph))
-                            .collect();
-                        let viewport_w = ui.available_width();
-                        for (idx, (tid, px_sz, pt_w, pt_h)) in pages_meta.into_iter().enumerate() {
-                            let disp_w = cur_disp_w;
-                            let disp_h = disp_w * (px_sz.y / px_sz.x.max(1.0));
-                            let side_pad = ((viewport_w - disp_w) * 0.5).max(2.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space(side_pad);
-                                let resp = ui.add(egui::Image::new((tid, Vec2::new(disp_w, disp_h))).sense(Sense::click()));
-                                if resp.clicked() {
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        let rel_x = ((pos.x - resp.rect.left()) / disp_w).clamp(0.0, 1.0);
-                                        let rel_y = ((pos.y - resp.rect.top()) / disp_h).clamp(0.0, 1.0);
-                                        let pt_x = (rel_x * pt_w) as f64;
-                                        let pt_y = (rel_y * pt_h) as f64;
-                                        if let (Some(root), Some(pdf_rel)) = (&self.open_project_root, &self.current_pdf_rel) {
-                                            if let Ok(v) = synctex(root, pdf_rel, (idx + 1) as u32, pt_x, pt_y) {
-                                                if let (Some(file), Some(line)) = (v["file"].as_str(), v["line"].as_u64()) {
-                                                    self.open_file(ctx, file);
-                                                    self.jump_to_line = Some(line as usize);
+                            let mut new_sel = self.pdf_sel;
+                            let mut sync_req: Option<(usize, f32, f32)> = None;
+                            let mut copy_req: Option<String> = None;
+                            let mut ask_ai_req: Option<String> = None;
+                            let mut clear_pdf_flash = false;
+                            let pdf_flash_snap = self.pdf_flash;
+
+                            sa.show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let cur_scroll_y = (ui.clip_rect().top() - ui.cursor().top()).max(0.0);
+                                ui.data_mut(|d| d.insert_temp(prev_y_id, cur_scroll_y));
+                                let viewport_w = ui.available_width();
+                                for (idx, page) in self.pdf_pages.iter().enumerate() {
+                                    let px_sz = page.tex.size_vec2();
+                                    let disp_w = cur_disp_w;
+                                    let disp_h = disp_w * (px_sz.y / px_sz.x.max(1.0));
+                                    let sx = disp_w / page.pt_width.max(1.0);
+                                    let sy = disp_h / page.pt_height.max(1.0);
+                                    let side_pad = ((viewport_w - disp_w) * 0.5).max(2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(side_pad);
+                                        let resp = ui.add(
+                                            egui::Image::new((page.tex.id(), Vec2::new(disp_w, disp_h)))
+                                                .sense(Sense::click_and_drag()),
+                                        );
+                                        if resp.hovered() && !page.chars.is_empty() {
+                                            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                                                let ptx = (pos.x - resp.rect.left()) / sx;
+                                                let pty = (pos.y - resp.rect.top()) / sy;
+                                                if page.chars.iter().any(|c| ptx >= c.x0 - 2.0 && ptx <= c.x1 + 2.0 && pty >= c.y0 - 2.0 && pty <= c.y1 + 2.0) {
+                                                    ctx.set_cursor_icon(egui::CursorIcon::Text);
                                                 }
                                             }
                                         }
-                                    }
+                                        if resp.drag_started() {
+                                            if let Some(pos) = resp.interact_pointer_pos() {
+                                                let ptx = (pos.x - resp.rect.left()) / sx;
+                                                let pty = (pos.y - resp.rect.top()) / sy;
+                                                if let Some(cidx) = nearest_pdf_char(&page.chars, ptx, pty) {
+                                                    new_sel = Some((idx, cidx, cidx));
+                                                }
+                                            }
+                                        } else if resp.dragged() {
+                                            if let Some(pos) = resp.interact_pointer_pos() {
+                                                let ptx = (pos.x - resp.rect.left()) / sx;
+                                                let pty = (pos.y - resp.rect.top()) / sy;
+                                                if let Some(cidx) = nearest_pdf_char(&page.chars, ptx, pty) {
+                                                    let anchor = match new_sel {
+                                                        Some((p, a, _)) if p == idx => a,
+                                                        _ => cidx,
+                                                    };
+                                                    new_sel = Some((idx, anchor, cidx));
+                                                }
+                                            }
+                                        } else if resp.double_clicked() {
+                                            if let Some(pos) = resp.interact_pointer_pos() {
+                                                let ptx = (pos.x - resp.rect.left()) / sx;
+                                                let pty = (pos.y - resp.rect.top()) / sy;
+                                                sync_req = Some((idx, ptx, pty));
+                                            }
+                                        } else if resp.clicked() {
+                                            new_sel = None;
+                                        }
+
+                                        // Paint selection highlights
+                                        if let Some((sel_p, a, b)) = new_sel {
+                                            if sel_p == idx && !page.chars.is_empty() {
+                                                let lo = a.min(b).min(page.chars.len() - 1);
+                                                let hi = a.max(b).min(page.chars.len() - 1);
+                                                let sel_col = Color32::from_rgba_unmultiplied(64, 156, 255, 82);
+                                                let painter = ui.painter().with_clip_rect(resp.rect);
+                                                let mut cur_rect: Option<egui::Rect> = None;
+                                                for ch in &page.chars[lo..=hi] {
+                                                    let r = egui::Rect::from_min_max(
+                                                        egui::pos2(resp.rect.left() + ch.x0 * sx, resp.rect.top() + ch.y0 * sy),
+                                                        egui::pos2(resp.rect.left() + ch.x1 * sx, resp.rect.top() + ch.y1 * sy),
+                                                    );
+                                                    cur_rect = match cur_rect {
+                                                        Some(cr) if (cr.center().y - r.center().y).abs() <= cr.height().max(8.0) * 0.65 => Some(cr.union(r)),
+                                                        Some(cr) => {
+                                                            painter.rect_filled(cr, CornerRadius::same(2), sel_col);
+                                                            Some(r)
+                                                        }
+                                                        None => Some(r),
+                                                    };
+                                                }
+                                                if let Some(cr) = cur_rect {
+                                                    painter.rect_filled(cr, CornerRadius::same(2), sel_col);
+                                                }
+                                            }
+                                        }
+
+                                        // Paint fading SyncTeX jump spotlight highlight
+                                        if let Some((fp, fx, fy, fw, fh, t0)) = pdf_flash_snap {
+                                            if fp == idx {
+                                                let elapsed = t0.elapsed().as_secs_f32();
+                                                if elapsed < 1.8 {
+                                                    let alpha = (1.0 - elapsed / 1.8).powi(2);
+                                                    let flash_rect = egui::Rect::from_min_size(
+                                                        egui::pos2(resp.rect.left() + fx * sx - 3.0, resp.rect.top() + fy * sy - 2.0),
+                                                        Vec2::new((fw * sx + 6.0).min(disp_w), fh * sy + 4.0),
+                                                    );
+                                                    ui.painter().with_clip_rect(resp.rect).rect(
+                                                        flash_rect,
+                                                        CornerRadius::same(4),
+                                                        pal.amber.gamma_multiply(0.32 * alpha),
+                                                        Stroke::new(1.5, pal.amber.gamma_multiply(0.85 * alpha)),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    ctx.request_repaint();
+                                                } else {
+                                                    clear_pdf_flash = true;
+                                                }
+                                            }
+                                        }
+
+                                        resp.context_menu(|ui| {
+                                            let has_sel_here = matches!(new_sel, Some((p, _, _)) if p == idx);
+                                            if ui.add_enabled(has_sel_here, egui::Button::new("Copy Selected Text").shortcut_text("Ctrl+C")).clicked() {
+                                                if let Some((_, a, b)) = new_sel {
+                                                    copy_req = Some(extract_selected_pdf_text(&page.chars, a, b));
+                                                }
+                                                ui.close();
+                                            }
+                                            if ui.add_enabled(has_sel_here, egui::Button::new("Ask AI About Selection")).clicked() {
+                                                if let Some((_, a, b)) = new_sel {
+                                                    ask_ai_req = Some(extract_selected_pdf_text(&page.chars, a, b));
+                                                }
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            if ui.add_enabled(!page.chars.is_empty(), egui::Button::new("Select All on Page")).clicked() {
+                                                new_sel = Some((idx, 0, page.chars.len() - 1));
+                                                ui.close();
+                                            }
+                                            if ui.add_enabled(new_sel.is_some(), egui::Button::new("Clear Selection")).clicked() {
+                                                new_sel = None;
+                                                ui.close();
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
                                 }
                             });
-                            ui.add_space(4.0);
+
+                            if clear_pdf_flash {
+                                self.pdf_flash = None;
+                            }
+                            self.pdf_sel = new_sel;
+                            if let Some(txt) = copy_req {
+                                if !txt.is_empty() {
+                                    ctx.copy_text(txt);
+                                    self.set_status("Copied PDF text", false);
+                                }
+                            }
+                            if let Some(txt) = ask_ai_req {
+                                if !txt.is_empty() {
+                                    self.show_ai_drawer = true;
+                                    self.ai_tab = AiTab::Chat;
+                                    self.chat_input = format!("Explain / improve this part from the PDF:\n\"{txt}\"");
+                                }
+                            }
+                            if let Some((pg_idx, pt_x, pt_y)) = sync_req {
+                                self.jump_pdf_to_code(ctx, pg_idx, pt_x, pt_y);
+                            }
                         }
-                    });
-                }
                     });
             });
 
@@ -3315,8 +4892,16 @@ impl TexCraftApp {
             ui.label(RichText::new(format!("Errors ({})", self.compile_errors.len())).strong().size(12.0).color(pal.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.autofix_toggle(ui);
-                if !self.compile_errors.is_empty() && ui.small_button("Fix all with AI").clicked() {
-                    self.start_ai_edit(ctx, "Fix all compile errors in this file.".into(), true);
+                if !self.compile_errors.is_empty() && ui.add_enabled(!self.chat_streaming, egui::Button::new("Fix all with AI").small()).clicked() {
+                    self.show_ai_drawer = true;
+                    self.ai_tab = AiTab::Edit;
+                    self.send_ai_turn(
+                        ctx,
+                        AiTab::Edit,
+                        "Diagnose and fix all compile errors across the project.".into(),
+                        false,
+                        0,
+                    );
                 }
             });
         });
@@ -3341,23 +4926,92 @@ impl TexCraftApp {
     }
 
     fn ui_ai_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
+        enum AiPanelAction {
+            OpenFile(String),
+            ShowDiff(DiffPreview),
+            ApplyOne(u64, usize, usize),
+            RevertOne(u64, usize, usize),
+            ApplyAll(u64, usize, bool),
+            RevertTurn(u64, usize),
+            InsertLatex(String),
+            CopyText(String),
+            SendFollowup(String),
+        }
+
+        let err_count = self.compile_errors.len();
         ui.horizontal(|ui| {
             if ui.selectable_label(self.ai_tab == AiTab::Chat, "Chat").clicked() {
                 self.ai_tab = AiTab::Chat;
             }
-            if ui.selectable_label(self.ai_tab == AiTab::Edit, "Edit").clicked() {
+            let edit_lbl = if err_count > 0 {
+                format!("Edit & Debug ({err_count})")
+            } else {
+                "Edit & Debug".into()
+            };
+            let edit_rt = if err_count > 0 && self.ai_tab != AiTab::Edit {
+                RichText::new(edit_lbl).color(pal.red)
+            } else {
+                RichText::new(edit_lbl)
+            };
+            if ui.selectable_label(self.ai_tab == AiTab::Edit, edit_rt).clicked() {
                 self.ai_tab = AiTab::Edit;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text("Close AI panel").clicked() {
                     self.show_ai_drawer = false;
                 }
-                if self.ai_tab == AiTab::Chat && ui.small_button("New").on_hover_text("New chat").clicked() {
-                    self.chat_messages.clear();
+                if ui
+                    .add_enabled(!self.chat_streaming, egui::Button::new("+ New").small())
+                    .on_hover_text("Start a new conversation session")
+                    .clicked()
+                {
+                    self.new_ai_session(self.ai_tab);
                 }
             });
         });
         ui.separator();
+
+        let tab = self.ai_tab;
+        let active_s_idx = self.ensure_active_session(tab);
+        let active_sid = self.chat_sessions[active_s_idx].id;
+
+        // Session switcher bar
+        let matching_sessions: Vec<(u64, String, usize)> = self
+            .chat_sessions
+            .iter()
+            .filter(|s| s.mode == tab)
+            .map(|s| (s.id, s.title.clone(), s.messages.len()))
+            .collect();
+        ui.horizontal(|ui| {
+            let cur_title = matching_sessions
+                .iter()
+                .find(|(id, _, _)| *id == active_sid)
+                .map(|(_, t, cnt)| {
+                    if *cnt > 0 { format!("{t} ({cnt})") } else { t.clone() }
+                })
+                .unwrap_or_else(|| "Session".into());
+            let show_del = matching_sessions.len() > 1 && !(self.chat_streaming && self.streaming_session_id == Some(active_sid));
+            let combo_w = (ui.available_width() - if show_del { 32.0 } else { 4.0 }).max(100.0);
+            egui::ComboBox::from_id_salt(("ai_session_picker", tab))
+                .selected_text(cur_title)
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for (sid, title, cnt) in &matching_sessions {
+                        let lbl = if *cnt > 0 { format!("{title} ({cnt})") } else { title.clone() };
+                        if ui.selectable_label(*sid == active_sid, lbl).clicked() {
+                            self.set_active_session_id(tab, *sid);
+                        }
+                    }
+                });
+            if show_del
+                && ui
+                    .small_button("Del")
+                    .on_hover_text("Delete current session")
+                    .clicked()
+            {
+                self.delete_ai_session(active_sid);
+            }
+        });
 
         // Model picker
         ui.horizontal(|ui| {
@@ -3370,7 +5024,7 @@ impl TexCraftApp {
                 let cur_label = self.models[self.selected_model_idx].0.clone();
                 egui::ComboBox::from_id_salt("ai_model_picker")
                     .selected_text(cur_label)
-                    .width(ui.available_width() - 10.0)
+                    .width((ui.available_width() - 4.0).max(100.0))
                     .show_ui(ui, |ui| {
                         for (idx, (lbl, _, _)) in self.models.iter().enumerate() {
                             if ui.selectable_label(self.selected_model_idx == idx, lbl).clicked() {
@@ -3381,158 +5035,420 @@ impl TexCraftApp {
             }
         });
 
-        ui.checkbox(&mut self.full_project_access, "Full Project Access (all chapters & .bib)");
+        // Context & Execution controls
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.full_project_access, "Full Project")
+                .on_hover_text("Include all project .tex and .bib files");
+            if tab == AiTab::Edit {
+                if ui
+                    .checkbox(&mut self.ai_auto_apply, "Auto-apply")
+                    .on_hover_text("Automatically apply AI edits and recompile after each reply")
+                    .changed()
+                {
+                    let v = self.ai_auto_apply;
+                    ui.data_mut(|d| d.insert_persisted(egui::Id::unique(AUTO_APPLY_ID), v));
+                }
+                if ui
+                    .add_enabled(self.ai_auto_apply, egui::Checkbox::new(&mut self.ai_auto_debug, "Auto-debug"))
+                    .on_hover_text("Automatically inspect compile failures and retry up to 3 passes")
+                    .changed()
+                {
+                    let v = self.ai_auto_debug;
+                    ui.data_mut(|d| d.insert_persisted(egui::Id::unique(AUTO_DEBUG_ID), v));
+                }
+            }
+        });
         ui.separator();
 
-        match self.ai_tab {
-            AiTab::Chat => {
-                let input_h = 84.0;
-                let chat_h = (ui.available_height() - input_h - 12.0).max(120.0);
+        let sel_info = Self::selected_text_with_lines(&self.code_text, self.cursor_range);
+        let busy = self.chat_streaming || self.agent_run.is_some();
+        let mut quick_prompt: Option<String> = None;
 
-                ui.allocate_ui(Vec2::new(ui.available_width(), chat_h), |ui| {
-                    ScrollArea::vertical().id_salt("ai_chat_scroll").stick_to_bottom(true).show(ui, |ui| {
-                        if self.chat_messages.is_empty() {
-                            ui.label(RichText::new("Ask about your paper, abstract, chapters, equations, or compile errors.").size(12.5).color(pal.muted));
-                        }
-                        let mut insert_req: Option<String> = None;
-                        let mut copy_req: Option<String> = None;
-                        let mut apply_edits_req: Option<(Vec<(String, String)>, bool)> = None;
-                        let msg_count = self.chat_messages.len();
-                        for (msg_idx, msg) in self.chat_messages.iter().enumerate() {
-                            let is_user = msg.role == "user";
-                            let is_last_streaming = self.chat_streaming && msg_idx + 1 == msg_count && !is_user;
-                            let bg = if is_user { pal.surface } else { pal.bg };
-                            Frame::new()
-                                .fill(bg)
-                                .stroke(Stroke::new(1.0, pal.line))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(if is_user { "You" } else { "inkTeX AI" }).strong().size(11.5).color(if is_user { pal.accent } else { pal.green }));
-                                        if is_last_streaming {
-                                            ui.add_space(6.0);
-                                            ui.add(egui::Spinner::new().size(12.0));
-                                            ui.label(RichText::new(if msg.text.is_empty() { "Thinking..." } else { "Generating..." }).size(11.0).color(pal.muted));
-                                        }
-                                    });
-                                    if !msg.thinking.is_empty() {
-                                        ui.collapsing("Reasoning", |ui| {
-                                            ui.label(RichText::new(&msg.thinking).size(11.5).color(pal.muted));
-                                        });
-                                    }
-                                    if !msg.text.is_empty() {
-                                        render_chat_markdown(ui, &msg.text, pal);
-                                    }
-                                    if !is_user && !msg.text.is_empty() {
-                                        let edits = parse_file_edits(&msg.text);
-                                        if !edits.is_empty() {
-                                            ui.add_space(6.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                for (path, content) in &edits {
-                                                    if ui.small_button(format!("Apply to {path}")).clicked() {
-                                                        apply_edits_req = Some((vec![(path.clone(), content.clone())], false));
-                                                    }
-                                                }
-                                                let all_btn = egui::Button::new(RichText::new(format!("Apply All ({}) & Recompile", edits.len())).color(Color32::WHITE)).fill(pal.green);
-                                                if ui.add(all_btn).clicked() {
-                                                    apply_edits_req = Some((edits.clone(), true));
-                                                }
-                                            });
-                                        } else if let Some(code) = extract_latex_block(&msg.text) {
-                                            ui.add_space(6.0);
-                                            ui.horizontal(|ui| {
-                                                if ui.small_button("Insert LaTeX").clicked() {
-                                                    insert_req = Some(code.clone());
-                                                }
-                                                if ui.small_button("Copy").clicked() {
-                                                    copy_req = Some(code.clone());
-                                                }
-                                            });
-                                        }
-                                    }
-                                });
-                            ui.add_space(6.0);
-                        }
-                        if let Some((edits, recompile)) = apply_edits_req {
-                            let count = edits.len();
-                            for (path, content) in edits {
-                                if let Err(e) = self.apply_file_edit(&path, &content) {
-                                    self.set_status(format!("Failed editing {path}: {e}"), true);
-                                }
-                            }
-                            self.set_status(format!("Applied AI edits to {count} file(s)"), false);
-                            if recompile {
-                                self.trigger_compile();
+        // Bottom input panel (pinned cleanly above the bottom status bar)
+        egui::Panel::bottom("ai_chat_input_bar")
+            .frame(Frame::NONE)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.separator();
+                if tab == AiTab::Edit && !busy {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        if err_count > 0 {
+                            let fix_btn = egui::Button::new(
+                                RichText::new(format!("Fix {err_count} Error(s)")).size(11.5).color(Color32::WHITE),
+                            )
+                            .fill(pal.red);
+                            if ui.add(fix_btn).on_hover_text("Diagnose & patch compile errors").clicked() {
+                                quick_prompt = Some("Diagnose and fix all current compile errors across the project.".into());
                             }
                         }
-                        if let Some(code) = insert_req {
-                            let c = insert_at_cursor(&mut self.code_text, self.cursor_range, &code);
-                            self.cursor_range = Some((c, c));
+                        if let Some((l1, l2, _)) = &sel_info {
+                            if ui
+                                .small_button(format!("Polish L{l1}-L{l2}"))
+                                .on_hover_text("Rewrite & improve the selected passage")
+                                .clicked()
+                            {
+                                quick_prompt = Some("Rewrite and polish only the selected LaTeX passage cleanly while preserving existing citations and labels.".into());
+                            }
                         }
-                        if let Some(code) = copy_req {
-                            ctx.copy_text(code);
-                            self.set_status("Copied LaTeX block", false);
+                        if ui.small_button("Polish File").on_hover_text("Proofread and refine active file").clicked() {
+                            quick_prompt = Some("Proofread, tighten, and polish the active file for clarity and academic style without altering technical meaning or citations.".into());
+                        }
+                        if ui.small_button("Check Refs").on_hover_text("Audit labels, \\ref, and \\cite across project").clicked() {
+                            quick_prompt = Some("Inspect all \\label, \\ref, \\eqref, and \\cite commands across the project and fix any undefined, duplicated, or broken references.".into());
                         }
                     });
-                });
+                    ui.add_space(2.0);
+                }
 
-                ui.separator();
+                let draft = if tab == AiTab::Edit { &mut self.edit_chat_input } else { &mut self.chat_input };
+                let hint = if tab == AiTab::Edit {
+                    "Describe an edit or bug to fix (follow-up anytime, Enter to execute)..."
+                } else {
+                    "Ask anything about your paper (Enter to send)..."
+                };
                 let resp = ui.add(
-                    TextEdit::multiline(&mut self.chat_input)
-                        .hint_text("Ask anything about your paper...")
+                    TextEdit::multiline(draft)
+                        .id_source(("ai_input_box", tab))
+                        .hint_text(hint)
                         .desired_rows(3)
                         .desired_width(ui.available_width()),
                 );
-                if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift) {
-                    self.start_chat_send(ctx);
-                }
+                let enter_send = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+                let mut send_clicked = false;
                 ui.horizontal(|ui| {
-                    if self.chat_streaming {
+                    if busy {
                         ui.add(egui::Spinner::new().size(14.0));
-                        ui.label(RichText::new("Generating...").size(12.0).color(pal.muted));
+                        let status_lbl = if let Some(run) = &self.agent_run {
+                            if run.awaiting_compile {
+                                "Compiling & verifying...".to_string()
+                            } else if run.debug_pass > 0 {
+                                format!("Auto-debugging ({}/{})...", run.debug_pass, run.max_debug_passes)
+                            } else {
+                                "Executing...".to_string()
+                            }
+                        } else {
+                            "Generating...".to_string()
+                        };
+                        ui.label(RichText::new(status_lbl).size(12.0).color(pal.muted));
                         if ui.button(RichText::new("Stop").color(pal.red)).clicked() {
                             self.chat_cancel.store(true, Ordering::SeqCst);
+                            self.agent_run = None;
                         }
                     } else {
-                        let send_btn = egui::Button::new(RichText::new("Send").color(Color32::WHITE)).fill(pal.accent);
+                        let (btn_lbl, btn_fill) = if tab == AiTab::Edit {
+                            ("Send & Execute", pal.green)
+                        } else {
+                            ("Send", pal.accent)
+                        };
+                        let send_btn = egui::Button::new(RichText::new(btn_lbl).color(Color32::WHITE)).fill(btn_fill);
                         if ui.add(send_btn).clicked() {
-                            self.start_chat_send(ctx);
+                            send_clicked = true;
+                        }
+                        if !self.current_file.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let scope = if let Some((l1, l2, _)) = &sel_info {
+                                    format!("{} · L{l1}-{l2}", self.current_file)
+                                } else {
+                                    self.current_file.clone()
+                                };
+                                ui.add(egui::Label::new(RichText::new(scope).size(11.0).color(pal.muted)).truncate());
+                            });
                         }
                     }
                 });
-            }
-            AiTab::Edit => {
-                ui.label(RichText::new("Describe how to rewrite or fix the current file:").size(12.5).color(pal.muted));
-                ui.add_space(6.0);
-                ui.add(
-                    TextEdit::multiline(&mut self.ai_edit_instruction)
-                        .hint_text("e.g., Fix grammar in the abstract, or tighten the introduction...")
-                        .desired_rows(5)
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let apply_btn = egui::Button::new(RichText::new(if self.ai_edit_busy { "Working..." } else { "Apply Edit (Current File)" }).color(Color32::WHITE)).fill(pal.accent);
-                    if ui.add_enabled(!self.ai_edit_busy && !self.ai_edit_instruction.trim().is_empty(), apply_btn).clicked() {
-                        let instr = self.ai_edit_instruction.trim().to_string();
-                        self.start_ai_edit(ctx, instr, false);
+                ui.add_space(2.0);
+                if (enter_send || send_clicked) && !busy {
+                    let msg = if tab == AiTab::Edit {
+                        std::mem::take(&mut self.edit_chat_input)
+                    } else {
+                        std::mem::take(&mut self.chat_input)
+                    };
+                    if !msg.trim().is_empty() {
+                        quick_prompt = Some(msg);
                     }
-                    if !self.compile_errors.is_empty() && ui.add_enabled(!self.ai_edit_busy, egui::Button::new("Fix Compile Errors")).clicked() {
-                        self.start_ai_edit(ctx, "Fix all compile errors.".into(), true);
-                    }
-                    let debug_proj_btn = egui::Button::new(RichText::new("Debug & Fix Any Project File").color(Color32::WHITE)).fill(pal.green);
-                    if ui.add_enabled(!self.chat_streaming, debug_proj_btn).clicked() {
-                        let custom = self.ai_edit_instruction.trim();
-                        self.chat_input = if custom.is_empty() {
-                            "Inspect all project files and compile errors. Debug and output <edit file=\"...\"> blocks for every file that needs fixing.".into()
+                }
+            });
+
+        if let Some(prompt) = quick_prompt {
+            self.send_ai_turn(ctx, tab, prompt, false, 0);
+        }
+
+        // Scrollable conversation
+        let active_s_idx = self.ensure_active_session(tab);
+        let active_sid = self.chat_sessions[active_s_idx].id;
+        let mut actions: Vec<AiPanelAction> = Vec::new();
+        let streaming_this_session = self.chat_streaming && self.streaming_session_id == Some(active_sid);
+
+        ScrollArea::vertical()
+            .id_salt(("ai_chat_scroll", tab, active_sid))
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                let messages = &self.chat_sessions[active_s_idx].messages;
+                if messages.is_empty() {
+                    ui.add_space(4.0);
+                    let intro = if tab == AiTab::Edit {
+                        "Conversational Code Editor & Debugger. Give an instruction—inkTeX edits the files, compiles, and verifies. Then keep chatting in the same thread to refine or debug!"
+                    } else {
+                        "Ask about your paper, structure, math equations, citations, or project chapters."
+                    };
+                    ui.label(RichText::new(intro).size(12.2).color(pal.muted));
+                    ui.add_space(8.0);
+                    if !busy {
+                        let starters: &[(&str, &str)] = if tab == AiTab::Edit {
+                            &[
+                                ("Debug & fix all compile errors", "Diagnose and fix all compile errors and broken references across the project."),
+                                ("Polish clarity & academic tone", "Proofread and refine the active file to improve clarity, flow, and academic tone."),
+                                ("Upgrade math & table formatting", "Inspect equations and tables in the active file, fixing alignment, booktabs formatting, and notation consistency."),
+                            ]
                         } else {
-                            format!("{custom}\n\nInspect all project files and output <edit file=\"...\"> blocks for every file that needs updating.")
+                            &[
+                                ("Summarize project structure", "Give a concise overview of all chapters and sections in this project."),
+                                ("Explain compile errors", "Explain the root cause of all current compile errors and how to fix them."),
+                            ]
                         };
-                        self.ai_tab = AiTab::Chat;
-                        self.start_chat_send(ctx);
+                        for (lbl, prompt) in starters {
+                            if ui.button(RichText::new(format!("-> {lbl}")).size(12.0).color(pal.accent)).clicked() {
+                                actions.push(AiPanelAction::SendFollowup((*prompt).to_string()));
+                            }
+                            ui.add_space(3.0);
+                        }
                     }
-                });
+                    return;
+                }
+
+                let msg_count = messages.len();
+                for (msg_idx, msg) in messages.iter().enumerate() {
+                    let is_user = msg.role == "user";
+                    let is_last_streaming = streaming_this_session && msg_idx + 1 == msg_count && !is_user;
+                    let bg = if is_user { pal.surface } else { pal.bg };
+                    Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, pal.line))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width() - 4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let (sender_lbl, sender_col) = if is_user {
+                                    if msg.is_auto { ("Auto-Debug", pal.amber) } else { ("You", pal.accent) }
+                                } else if tab == AiTab::Edit {
+                                    ("inkTeX Agent", pal.green)
+                                } else {
+                                    ("inkTeX AI", pal.green)
+                                };
+                                ui.label(RichText::new(sender_lbl).strong().size(11.5).color(sender_col));
+                                if is_user && !msg.context_badge.is_empty() {
+                                    Frame::new()
+                                        .fill(pal.panel)
+                                        .stroke(Stroke::new(1.0, pal.line))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(&msg.context_badge).size(10.5).color(pal.muted));
+                                        });
+                                }
+                                if is_last_streaming {
+                                    ui.add_space(4.0);
+                                    ui.add(egui::Spinner::new().size(12.0));
+                                    let active_files = in_progress_edit_files(&msg.text);
+                                    let st = if !active_files.is_empty() {
+                                        format!("Editing {}...", active_files[0])
+                                    } else if msg.text.is_empty() {
+                                        "Thinking...".into()
+                                    } else {
+                                        "Writing response...".into()
+                                    };
+                                    ui.label(RichText::new(st).size(11.0).color(pal.muted));
+                                }
+                            });
+
+                            if !msg.thinking.is_empty() {
+                                ui.collapsing("Reasoning", |ui| {
+                                    ui.label(RichText::new(&msg.thinking).size(11.5).color(pal.muted));
+                                });
+                            }
+
+                            let display_txt = strip_edit_blocks_for_display(&msg.text);
+                            if !display_txt.is_empty() {
+                                render_chat_markdown(ui, &display_txt, pal);
+                            }
+
+                            // File Change Cards
+                            if !msg.changes.is_empty() {
+                                ui.add_space(6.0);
+                                for (c_idx, chg) in msg.changes.iter().enumerate() {
+                                    Frame::new()
+                                        .fill(pal.surface)
+                                        .stroke(Stroke::new(1.0, pal.line))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(7))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width() - 4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(RichText::new(&chg.file).strong().size(12.0).color(pal.text));
+                                                ui.label(RichText::new(&chg.mode_label).size(10.5).color(pal.muted));
+                                                if chg.added > 0 || chg.removed > 0 {
+                                                    ui.label(RichText::new(format!("+{}", chg.added)).size(11.0).color(pal.green));
+                                                    ui.label(RichText::new(format!("-{}", chg.removed)).size(11.0).color(pal.red));
+                                                }
+                                                let (st_txt, st_col) = match &chg.status {
+                                                    ChangeStatus::Applied => ("Applied", pal.green),
+                                                    ChangeStatus::Pending => ("Pending", pal.amber),
+                                                    ChangeStatus::Reverted => ("Reverted", pal.muted),
+                                                    ChangeStatus::Failed(_) => ("Failed", pal.red),
+                                                };
+                                                ui.label(RichText::new(st_txt).strong().size(11.0).color(st_col));
+                                            });
+                                            if let ChangeStatus::Failed(err) = &chg.status {
+                                                ui.label(RichText::new(err).size(11.0).color(pal.red));
+                                            }
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui.small_button("Open").clicked() {
+                                                    actions.push(AiPanelAction::OpenFile(chg.file.clone()));
+                                                }
+                                                let can_preview = !matches!(chg.status, ChangeStatus::Failed(_));
+                                                if can_preview && ui.small_button("Full Diff").clicked() {
+                                                    actions.push(AiPanelAction::ShowDiff(DiffPreview {
+                                                        file: chg.file.clone(),
+                                                        proposed: chg.after.clone(),
+                                                        added: chg.added,
+                                                        removed: chg.removed,
+                                                        diff_lines: chg.diff_lines.clone(),
+                                                        recompile_after: tab == AiTab::Edit,
+                                                        read_only: chg.status == ChangeStatus::Applied,
+                                                        chat_ref: Some((active_sid, msg_idx, c_idx)),
+                                                    }));
+                                                }
+                                                match &chg.status {
+                                                    ChangeStatus::Pending | ChangeStatus::Reverted => {
+                                                        if ui.small_button("Apply").clicked() {
+                                                            actions.push(AiPanelAction::ApplyOne(active_sid, msg_idx, c_idx));
+                                                        }
+                                                    }
+                                                    ChangeStatus::Applied => {
+                                                        if ui.small_button("Revert").clicked() {
+                                                            actions.push(AiPanelAction::RevertOne(active_sid, msg_idx, c_idx));
+                                                        }
+                                                    }
+                                                    ChangeStatus::Failed(err) if !busy && ui.small_button("Retry").clicked() => {
+                                                        actions.push(AiPanelAction::SendFollowup(format!(
+                                                            "Patch failed on {} ({err}). Inspect the exact lines of {} and provide a clean <replace> or <edit> block.",
+                                                            chg.file, chg.file
+                                                        )));
+                                                    }
+                                                    _ => {}
+                                                }
+                                            });
+                                            if !chg.diff_lines.is_empty() {
+                                                egui::CollapsingHeader::new(RichText::new("Preview diff").size(11.0).color(pal.muted))
+                                                    .id_salt(("inline_diff", active_sid, msg_idx, c_idx))
+                                                    .show(ui, |ui| {
+                                                        for dl in chg.diff_lines.iter().take(60) {
+                                                            let (dbg, dcol, pfx) = match dl.kind {
+                                                                DiffLineKind::Added => (pal.diff_add_bg, pal.green, "+"),
+                                                                DiffLineKind::Removed => (pal.diff_del_bg, pal.red, "-"),
+                                                                DiffLineKind::Context => (Color32::TRANSPARENT, pal.muted, " "),
+                                                            };
+                                                            let lno = dl.new_line.or(dl.old_line).map_or_else(|| "   ".into(), |n| format!("{n:>3}"));
+                                                            Frame::new().fill(dbg).show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!("{lno} {pfx} {}", dl.text))
+                                                                        .font(FontId::monospace(11.0))
+                                                                        .color(dcol),
+                                                                );
+                                                            });
+                                                        }
+                                                        if chg.diff_lines.len() > 60 {
+                                                            ui.label(RichText::new("... (click Full Diff for complete file diff)").size(10.5).color(pal.muted));
+                                                        }
+                                                    });
+                                            }
+                                        });
+                                    ui.add_space(4.0);
+                                }
+
+                                // Turn-level batch buttons
+                                let pending_cnt = msg.changes.iter().filter(|c| matches!(c.status, ChangeStatus::Pending | ChangeStatus::Reverted)).count();
+                                let applied_cnt = msg.changes.iter().filter(|c| c.status == ChangeStatus::Applied).count();
+                                if pending_cnt > 0 || applied_cnt > 0 {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if pending_cnt > 0 {
+                                            let all_btn = egui::Button::new(
+                                                RichText::new(format!("Apply All ({pending_cnt}) & Recompile")).color(Color32::WHITE),
+                                            )
+                                            .fill(pal.green);
+                                            if ui.add(all_btn).clicked() {
+                                                actions.push(AiPanelAction::ApplyAll(active_sid, msg_idx, true));
+                                            }
+                                        }
+                                        if applied_cnt > 0 && ui.small_button("Revert Turn").clicked() {
+                                            actions.push(AiPanelAction::RevertTurn(active_sid, msg_idx));
+                                        }
+                                    });
+                                }
+                            } else if !is_user && !msg.text.is_empty() && !is_last_streaming {
+                                if let Some(code) = extract_latex_block(&msg.text) {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Insert LaTeX").clicked() {
+                                            actions.push(AiPanelAction::InsertLatex(code.clone()));
+                                        }
+                                        if ui.small_button("Copy").clicked() {
+                                            actions.push(AiPanelAction::CopyText(code));
+                                        }
+                                    });
+                                }
+                            }
+
+                            // Compile status footer
+                            if let Some(st) = &msg.compile_status {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| match st {
+                                    TurnCompileStatus::Compiling => {
+                                        ui.add(egui::Spinner::new().size(12.0));
+                                        ui.label(RichText::new("Compiling project...").size(11.5).color(pal.muted));
+                                    }
+                                    TurnCompileStatus::Success { ms } => {
+                                        ui.label(RichText::new(format!("Compiled cleanly in {ms} ms")).strong().size(11.5).color(pal.green));
+                                    }
+                                    TurnCompileStatus::Failed { errors } => {
+                                        ui.label(RichText::new(format!("Compile failed ({errors} error(s))")).strong().size(11.5).color(pal.red));
+                                        if !busy && ui.small_button("Debug Errors").clicked() {
+                                            actions.push(AiPanelAction::SendFollowup(
+                                                "Diagnose and fix the remaining compile errors shown in <compile_errors> and <compile_log_tail>.".into(),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+
+        for act in actions {
+            match act {
+                AiPanelAction::OpenFile(f) => self.open_file(ctx, &f),
+                AiPanelAction::ShowDiff(preview) => self.ai_diff_proposal = Some(preview),
+                AiPanelAction::ApplyOne(sid, midx, cidx) => self.apply_change(sid, midx, cidx),
+                AiPanelAction::RevertOne(sid, midx, cidx) => self.revert_change(sid, midx, cidx),
+                AiPanelAction::ApplyAll(sid, midx, recompile) => self.apply_turn_pending(sid, midx, recompile),
+                AiPanelAction::RevertTurn(sid, midx) => self.revert_turn(sid, midx),
+                AiPanelAction::InsertLatex(code) => {
+                    self.push_undo();
+                    let c = insert_at_cursor(&mut self.code_text, self.cursor_range, &code);
+                    self.cursor_range = Some((c, c));
+                    self.last_edit_time = Some(Instant::now());
+                }
+                AiPanelAction::CopyText(code) => {
+                    ctx.copy_text(code);
+                    self.set_status("Copied LaTeX block", false);
+                }
+                AiPanelAction::SendFollowup(prompt) => {
+                    self.send_ai_turn(ctx, tab, prompt, false, 0);
+                }
             }
         }
     }
@@ -4299,47 +6215,89 @@ impl TexCraftApp {
             }
         }
 
-        // Symbols Picker Dialog
+        // Symbols, Structures & Formulas Picker Dialog
         if self.show_symbols_dlg {
             let mut open = true;
-            egui::Window::new("LaTeX Symbols & Structures")
+            egui::Window::new("LaTeX Symbols, Structures & Formulas")
                 .open(&mut open)
                 .collapsible(false)
-                .default_size([420.0, 260.0])
+                .default_size([520.0, 400.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    const SYMS: &[(&str, &str)] = &[
-                        ("Frac", "\\frac{a}{b}"),
-                        ("Sqrt", "\\sqrt{x}"),
-                        ("Sum", "\\sum_{i=1}^{n}"),
-                        ("Int", "\\int_{a}^{b}"),
-                        ("α", "\\alpha"),
-                        ("β", "\\beta"),
-                        ("γ", "\\gamma"),
-                        ("δ", "\\delta"),
-                        ("θ", "\\theta"),
-                        ("λ", "\\lambda"),
-                        ("μ", "\\mu"),
-                        ("σ", "\\sigma"),
-                        ("Ω", "\\Omega"),
-                        ("≤", "\\leq"),
-                        ("≥", "\\geq"),
-                        ("≠", "\\neq"),
-                        ("≈", "\\approx"),
-                        ("∈", "\\in"),
-                        ("∀", "\\forall"),
-                        ("∃", "\\exists"),
-                        ("→", "\\rightarrow"),
-                        ("⇒", "\\Rightarrow"),
-                        ("∞", "\\infty"),
-                        ("∂", "\\partial"),
-                        ("∇", "\\nabla"),
-                    ];
-                    ui.horizontal_wrapped(|ui| {
-                        for (lbl, tex) in SYMS {
-                            if ui.button(*lbl).on_hover_text(*tex).clicked() {
-                                let c = insert_at_cursor(&mut self.code_text, self.cursor_range, tex);
-                                self.cursor_range = Some((c, c));
+                    ui.horizontal(|ui| {
+                        for (idx, name) in ["Structures", "Formulas", "Greek & Sets", "Operators"].into_iter().enumerate() {
+                            let active = self.symbols_tab == idx as u8;
+                            if ui.selectable_label(active, RichText::new(name).strong()).clicked() {
+                                self.symbols_tab = idx as u8;
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.checkbox(&mut self.symbols_auto_math, "Auto $...$")
+                                .on_hover_text("Wrap in $...$ or \\[...\\] when cursor is outside math mode");
+                        });
+                    });
+                    ui.separator();
+                    let auto_math = self.symbols_auto_math;
+                    ScrollArea::vertical().id_salt("symbols_picker_scroll").max_height(320.0).show(ui, |ui| {
+                        match self.symbols_tab {
+                            0 => {
+                                for grp in MATH_STRUCTURE_GROUPS {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(*grp).size(11.0).strong().color(pal.muted));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for t in MATH_STRUCTURES.iter().filter(|t| t.group == *grp) {
+                                            if ui.button(t.label).on_hover_text(t.latex).clicked() {
+                                                self.insert_math_snippet(t.pkgs, t.latex, t.display_block, t.standalone_env, auto_math);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            1 => {
+                                ui.add_space(2.0);
+                                for t in MATH_FORMULAS {
+                                    let btn = egui::Button::new(
+                                        RichText::new(format!("{}   ·   {}", t.label, t.preview)).size(12.5).color(pal.text),
+                                    )
+                                    .min_size(Vec2::new(ui.available_width().max(200.0), 26.0));
+                                    if ui.add(btn).on_hover_text(t.latex).clicked() {
+                                        self.insert_math_snippet(t.pkgs, t.latex, t.display_block, t.standalone_env, true);
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                            }
+                            2 => {
+                                for (heading, list, pkgs) in [
+                                    ("LOWERCASE GREEK", MATH_GREEK_LOWER, &[][..]),
+                                    ("UPPERCASE GREEK", MATH_GREEK_UPPER, &[][..]),
+                                    ("NUMBER SETS", MATH_SETS, &["amssymb"][..]),
+                                ] {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(heading).size(11.0).strong().color(pal.muted));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (lbl, tex) in list {
+                                            if ui.button(*lbl).on_hover_text(*tex).clicked() {
+                                                self.insert_math_snippet(pkgs, tex, false, false, auto_math);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            _ => {
+                                for (heading, list) in [
+                                    ("RELATIONS & OPERATORS", MATH_OPERATORS),
+                                    ("ARROWS & GEOMETRY", MATH_ARROWS),
+                                ] {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(heading).size(11.0).strong().color(pal.muted));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (lbl, tex) in list {
+                                            if ui.button(*lbl).on_hover_text(*tex).clicked() {
+                                                self.insert_math_snippet(&[], tex, false, false, auto_math);
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         }
                     });
@@ -4564,21 +6522,6 @@ fn find_compiler_desc() -> String {
     }
 }
 
-fn file_badge_label(path: &str) -> &'static str {
-    let l = path.to_lowercase();
-    if l.ends_with(".tex") || l.ends_with(".sty") || l.ends_with(".cls") {
-        "TEX"
-    } else if l.ends_with(".bib") {
-        "BIB"
-    } else if l.ends_with(".pdf") {
-        "PDF"
-    } else if l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".eps") {
-        "IMG"
-    } else {
-        "TXT"
-    }
-}
-
 /// Custom-painted geometric line chevron (no 3D emojis, no play/pause triangle look).
 const LOGIN_SKIPPED: &str = "login_skipped";
 const TEXT_SCALE_ID: &str = "ui_text_scale";
@@ -4661,12 +6604,14 @@ mod login_tests {
 
 const HOME_SEARCH_HINT: &str = "Search projects";
 const AUTOFIX_ID: &str = "ai_autofix";
+const AUTO_APPLY_ID: &str = "ai_auto_apply";
+const AUTO_DEBUG_ID: &str = "ai_auto_debug";
 const AUTOFIX_MAX: u8 = 3;
 const PINNED_ID: &str = "pinned_projects";
 
 /// Search field: solid fill, visible border with an accent focus ring, magnifier, clear button and a Ctrl+F hint.
 fn search_box(ui: &mut Ui, pal: ThemePalette, text: &mut String, hint: &str, width: f32, height: f32) -> egui::Response {
-    let id = egui::Id::new(("search_box", hint));
+    let id = egui::Id::unique(("search_box", hint));
     let focused = ui.memory(|m| m.has_focus(id));
     let border = if focused { Stroke::new(1.5, pal.accent) } else { Stroke::new(1.0, pal.line) };
     Frame::new()
@@ -4772,6 +6717,24 @@ mod home_sort_tests {
     }
 }
 
+#[cfg(test)]
+mod math_mode_tests {
+    use super::*;
+
+    #[test]
+    fn math_mode_detection_handles_delimiters_and_comments() {
+        assert!(!is_in_math_mode("Plain prose ", 12));
+        assert!(is_in_math_mode("Area $x + ", 10));
+        assert!(!is_in_math_mode("Area $x$ prose ", 15));
+        assert!(!is_in_math_mode("Price is \\$100 ", 15));
+        assert!(!is_in_math_mode("% $ignored\nprose ", 18));
+        assert!(is_in_math_mode("See \\[ a + ", 11));
+        assert!(!is_in_math_mode("See \\[ a \\] prose ", 18));
+        assert!(is_in_math_mode("\\begin{equation}\n a + ", 22));
+        assert!(!is_in_math_mode("\\begin{equation}\n a\n\\end{equation}\nprose ", 41));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum WinBtn {
     Min,
@@ -4829,7 +6792,7 @@ fn window_edges(ctx: &egui::Context, pal: ThemePalette) {
         return;
     }
     let screen = ctx.content_rect();
-    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("win_border")))
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("win_border")))
         .rect_stroke(screen, 0.0, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
 
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
@@ -4930,7 +6893,12 @@ fn pop_bar_button(ui: &mut Ui, pal: ThemePalette, label: &str, size_px: f32, act
 
 fn top_menu_button(ui: &mut Ui, pal: ThemePalette, label: &str, add_contents: impl FnOnce(&mut Ui)) {
     let resp = pop_bar_button(ui, pal, label, 13.0, false, pal.text);
-    egui::Popup::menu(&resp).show(add_contents);
+    egui::Popup::menu(&resp)
+        .frame(pal.glass_menu_frame())
+        .show(|ui| {
+            paint_frosted_menu_bg(ui, pal);
+            add_contents(ui);
+        });
 }
 
 fn paint_chevron(ui: &Ui, rect: egui::Rect, expanded: bool, color: Color32) {
@@ -4955,15 +6923,265 @@ fn paint_chevron(ui: &Ui, rect: egui::Rect, expanded: bool, color: Color32) {
     ui.painter().line_segment([pts[1], pts[2]], stroke);
 }
 
-fn paint_doc_badge(ui: &mut Ui, color: Color32, text: &str) {
-    Frame::new()
-        .fill(color.linear_multiply(0.16))
-        .stroke(Stroke::new(1.0, color.linear_multiply(0.5)))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(4, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).font(FontId::monospace(9.5)).strong().color(color));
-        });
+fn apple_ease_out(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn apple_anim(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, open: bool, secs: f32) -> f32 {
+    apple_ease_out(ctx.animate_value_with_time(egui::Id::unique(id), if open { 1.0 } else { 0.0 }, secs))
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| ((x as f32) + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn strip_history_ts(name: &str) -> &str {
+    name.split_once('-').map_or(name, |(_, rest)| rest)
+}
+
+fn nearest_pdf_char(chars: &[PdfChar], pt_x: f32, pt_y: f32) -> Option<usize> {
+    if chars.is_empty() {
+        return None;
+    }
+    if let Some(exact) = chars.iter().position(|c| pt_x >= c.x0 - 2.0 && pt_x <= c.x1 + 2.0 && pt_y >= c.y0 - 2.0 && pt_y <= c.y1 + 2.0) {
+        return Some(exact);
+    }
+    chars
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let da = ((pt_x - (a.x0 + a.x1) * 0.5).powi(2)) + ((pt_y - (a.y0 + a.y1) * 0.5) * 2.5).powi(2);
+            let db = ((pt_x - (b.x0 + b.x1) * 0.5).powi(2)) + ((pt_y - (b.y0 + b.y1) * 0.5) * 2.5).powi(2);
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i)
+}
+
+fn extract_selected_pdf_text(chars: &[PdfChar], a: usize, b: usize) -> String {
+    if chars.is_empty() {
+        return String::new();
+    }
+    let lo = a.min(b).min(chars.len() - 1);
+    let hi = a.max(b).min(chars.len() - 1);
+    let mut out = String::new();
+    let mut prev: Option<&PdfChar> = None;
+    for ch in &chars[lo..=hi] {
+        if let Some(p) = prev {
+            let p_mid = (p.y0 + p.y1) * 0.5;
+            let c_mid = (ch.y0 + ch.y1) * 0.5;
+            let p_h = (p.y1 - p.y0).max(6.0);
+            if (c_mid - p_mid).abs() > p_h * 0.65 {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else if ch.x0 - p.x1 > p_h * 0.22
+                && !out.ends_with(char::is_whitespace)
+                && !ch.text.starts_with(char::is_whitespace)
+            {
+                out.push(' ');
+            }
+        }
+        out.push_str(&ch.text);
+        prev = Some(ch);
+    }
+    out.trim().to_string()
+}
+
+/// Strip LaTeX commands from one source line so plain prose phrases can match PDF text.
+fn plain_latex_line(line: &str) -> String {
+    let s = line.split('%').next().unwrap_or("");
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            while let Some(&nc) = chars.peek() {
+                if nc.is_ascii_alphabetic() || nc == '*' {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if matches!(chars.peek(), Some('{')) {
+                out.push(' ');
+            }
+        } else if matches!(c, '{' | '}' | '[' | ']' | '$' | '~') {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn find_phrase_in_pdf_pages(pages: &[PdfPageView], cleaned: &str) -> Option<(usize, f32, f32, f32, f32)> {
+    let words: Vec<&str> = cleaned.split_whitespace().filter(|w| w.len() >= 3).collect();
+    if words.is_empty() {
+        return None;
+    }
+    let query = words[..words.len().min(4)].join(" ");
+    if query.len() < 4 {
+        return None;
+    }
+    for (pidx, page) in pages.iter().enumerate() {
+        if page.chars.is_empty() {
+            continue;
+        }
+        let mut norm = String::new();
+        let mut span_idx: Vec<usize> = Vec::new();
+        let mut prev: Option<&PdfChar> = None;
+        for (i, ch) in page.chars.iter().enumerate() {
+            if let Some(p) = prev {
+                let p_h = (p.y1 - p.y0).max(6.0);
+                let nl = ((ch.y0 + ch.y1) * 0.5 - (p.y0 + p.y1) * 0.5).abs() > p_h * 0.65;
+                if (nl || ch.x0 - p.x1 > p_h * 0.22) && !norm.ends_with(' ') {
+                    norm.push(' ');
+                    span_idx.push(i);
+                }
+            }
+            for c in ch.text.chars() {
+                if c.is_alphanumeric() {
+                    for lc in c.to_lowercase() {
+                        norm.push(lc);
+                        span_idx.push(i);
+                    }
+                } else if !norm.ends_with(' ') {
+                    norm.push(' ');
+                    span_idx.push(i);
+                }
+            }
+            prev = Some(ch);
+        }
+        if let Some(byte_pos) = norm.find(&query) {
+            let start_pos = norm[..byte_pos].chars().count();
+            let q_chars = query.chars().count().max(1);
+            let end_pos = (start_pos + q_chars - 1).min(span_idx.len().saturating_sub(1));
+            let c_start = span_idx[start_pos];
+            let c_end = span_idx[end_pos];
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, 0.0f32, 0.0f32);
+            for ch in &page.chars[c_start..=c_end] {
+                x0 = x0.min(ch.x0);
+                y0 = y0.min(ch.y0);
+                x1 = x1.max(ch.x1);
+                y1 = y1.max(ch.y1);
+            }
+            if x1 > x0 && y1 > y0 {
+                return Some((pidx, x0, y0, x1 - x0, y1 - y0));
+            }
+        }
+    }
+    None
+}
+
+fn paint_4pt_star(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
+    let w = r * 0.32;
+    painter.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(c.x, c.y - r), egui::pos2(c.x + w, c.y), egui::pos2(c.x, c.y + r), egui::pos2(c.x - w, c.y)],
+        color,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(c.x + r, c.y), egui::pos2(c.x, c.y + w), egui::pos2(c.x - r, c.y), egui::pos2(c.x, c.y - w)],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn paint_sparkle_icon(painter: &egui::Painter, c: egui::Pos2, r: f32, color: Color32) {
+    paint_4pt_star(painter, c, r, color);
+    paint_4pt_star(painter, egui::pos2(c.x + r * 0.72, c.y - r * 0.72), r * 0.34, color);
+}
+
+fn paint_folder_icon(ui: &mut Ui, pal: ThemePalette, expanded: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let col = pal.amber;
+    let body = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 1.5, rect.top() + 4.5),
+        egui::pos2(rect.right() - 1.5, rect.bottom() - 2.0),
+    );
+    let tab = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 1.5, rect.top() + 2.5),
+        egui::pos2(rect.left() + 7.0, rect.top() + 5.5),
+    );
+    p.rect_filled(tab, CornerRadius::same(1), col);
+    p.rect_filled(body, CornerRadius::same(2), col.gamma_multiply(if expanded { 0.85 } else { 0.65 }));
+}
+
+fn paint_file_type_icon(ui: &mut Ui, pal: ThemePalette, path: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let l = path.to_lowercase();
+    let box_r = rect.shrink2(Vec2::new(2.0, 1.0));
+    if l.ends_with(".bib") {
+        // Amber bibliography book icon
+        p.rect_filled(box_r, CornerRadius::same(2), pal.amber.gamma_multiply(0.22));
+        p.rect_stroke(box_r, CornerRadius::same(2), Stroke::new(1.1, pal.amber), egui::StrokeKind::Inside);
+        let spine = egui::Rect::from_min_max(box_r.left_top(), egui::pos2(box_r.left() + 3.0, box_r.bottom()));
+        p.rect_filled(spine, CornerRadius::same(1), pal.amber);
+        p.line_segment([egui::pos2(box_r.left() + 5.0, box_r.top() + 4.5), egui::pos2(box_r.right() - 2.0, box_r.top() + 4.5)], Stroke::new(1.0, pal.amber));
+        p.line_segment([egui::pos2(box_r.left() + 5.0, box_r.top() + 7.5), egui::pos2(box_r.right() - 3.0, box_r.top() + 7.5)], Stroke::new(1.0, pal.amber));
+    } else if l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".eps") {
+        // Green picture frame with sun + mountain
+        p.rect_filled(box_r, CornerRadius::same(2), pal.green.gamma_multiply(0.2));
+        p.rect_stroke(box_r, CornerRadius::same(2), Stroke::new(1.1, pal.green), egui::StrokeKind::Inside);
+        p.circle_filled(egui::pos2(box_r.right() - 3.5, box_r.top() + 3.8), 1.4, pal.green);
+        let mtn = vec![
+            egui::pos2(box_r.left() + 1.5, box_r.bottom() - 1.5),
+            egui::pos2(box_r.left() + 4.8, box_r.top() + 6.5),
+            egui::pos2(box_r.right() - 1.5, box_r.bottom() - 1.5),
+        ];
+        p.add(egui::Shape::convex_polygon(mtn, pal.green, Stroke::NONE));
+    } else {
+        let col = if l.ends_with(".pdf") {
+            pal.red
+        } else if l.ends_with(".tex") {
+            pal.accent
+        } else if l.ends_with(".sty") || l.ends_with(".cls") {
+            Color32::from_rgb(168, 85, 247)
+        } else {
+            pal.muted
+        };
+        p.rect_filled(box_r, CornerRadius::same(2), col.gamma_multiply(0.18));
+        p.rect_stroke(box_r, CornerRadius::same(2), Stroke::new(1.1, col), egui::StrokeKind::Inside);
+        if l.ends_with(".pdf") {
+            let band = egui::Rect::from_min_max(
+                egui::pos2(box_r.left() + 1.5, box_r.center().y - 1.5),
+                egui::pos2(box_r.right() - 1.5, box_r.center().y + 2.0),
+            );
+            p.rect_filled(band, CornerRadius::same(1), col);
+        } else {
+            for dy in [4.0, 6.8, 9.6] {
+                let r_pad = if dy > 8.0 { 4.0 } else { 2.2 };
+                p.line_segment(
+                    [egui::pos2(box_r.left() + 2.2, box_r.top() + dy), egui::pos2(box_r.right() - r_pad, box_r.top() + dy)],
+                    Stroke::new(1.0, col),
+                );
+            }
+        }
+    }
 }
 
 fn format_rel_time(unix_secs: u64) -> String {
@@ -5092,4 +7310,625 @@ fn render_chat_markdown(ui: &mut Ui, text: &str, pal: ThemePalette) {
     }
 
     ui.add(egui::Label::new(job).selectable(true).wrap());
+}
+
+struct MathTemplate {
+    group: &'static str,
+    label: &'static str,
+    preview: &'static str,
+    pkgs: &'static [&'static str],
+    latex: &'static str,
+    display_block: bool,
+    standalone_env: bool,
+}
+
+const MATH_STRUCTURE_GROUPS: &[&str] = &[
+    "Fractions",
+    "Roots & Powers",
+    "Calculus & Series",
+    "Matrices & Systems",
+    "Brackets & Accents",
+];
+
+const MATH_STRUCTURES: &[MathTemplate] = &[
+    MathTemplate {
+        group: "Fractions",
+        label: "a/b  Fraction",
+        preview: "",
+        pkgs: &[],
+        latex: "\\frac{a}{b}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Fractions",
+        label: "a/b  Display Fraction",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "\\dfrac{a}{b}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Fractions",
+        label: "a/(b/c)  Nested Fraction",
+        preview: "",
+        pkgs: &[],
+        latex: "\\frac{a}{\\frac{b}{c}}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Fractions",
+        label: "a b/c  Mixed Fraction",
+        preview: "",
+        pkgs: &[],
+        latex: "a\\frac{b}{c}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Roots & Powers",
+        label: "√x  Square Root",
+        preview: "",
+        pkgs: &[],
+        latex: "\\sqrt{x}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Roots & Powers",
+        label: "ⁿ√x  n-th Root",
+        preview: "",
+        pkgs: &[],
+        latex: "\\sqrt[n]{x}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Roots & Powers",
+        label: "xⁿ  Superscript / Power",
+        preview: "",
+        pkgs: &[],
+        latex: "x^{n}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Roots & Powers",
+        label: "xᵢ  Subscript",
+        preview: "",
+        pkgs: &[],
+        latex: "x_{i}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Roots & Powers",
+        label: "xᵢⁿ  Sub & Superscript",
+        preview: "",
+        pkgs: &[],
+        latex: "x_{i}^{n}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Calculus & Series",
+        label: "∑  Summation",
+        preview: "",
+        pkgs: &[],
+        latex: "\\sum_{i=1}^{n} a_i",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Calculus & Series",
+        label: "∏  Product",
+        preview: "",
+        pkgs: &[],
+        latex: "\\prod_{i=1}^{n} a_i",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Calculus & Series",
+        label: "∫  Definite Integral",
+        preview: "",
+        pkgs: &[],
+        latex: "\\int_{a}^{b} f(x)\\,dx",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Calculus & Series",
+        label: "∬  Double Integral",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "\\iint_{D} f(x,y)\\,dA",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Calculus & Series",
+        label: "lim  Limit",
+        preview: "",
+        pkgs: &[],
+        latex: "\\lim_{x \\to \\infty} f(x)",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Calculus & Series",
+        label: "dy/dx  Derivative",
+        preview: "",
+        pkgs: &[],
+        latex: "\\frac{dy}{dx}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Calculus & Series",
+        label: "∂f/∂x  Partial Derivative",
+        preview: "",
+        pkgs: &[],
+        latex: "\\frac{\\partial f}{\\partial x}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Matrices & Systems",
+        label: "[2×2]  Bracket Matrix",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "\\begin{bmatrix}\n  a & b \\\\\n  c & d\n\\end{bmatrix}",
+        display_block: true,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Matrices & Systems",
+        label: "(2×2)  Paren Matrix",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "\\begin{pmatrix}\n  a & b \\\\\n  c & d\n\\end{pmatrix}",
+        display_block: true,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Matrices & Systems",
+        label: "|2×2|  Determinant",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "\\begin{vmatrix}\n  a & b \\\\\n  c & d\n\\end{vmatrix}",
+        display_block: true,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Matrices & Systems",
+        label: "[3×3]  Matrix 3×3",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "\\begin{bmatrix}\n  a_{11} & a_{12} & a_{13} \\\\\n  a_{21} & a_{22} & a_{23} \\\\\n  a_{31} & a_{32} & a_{33}\n\\end{bmatrix}",
+        display_block: true,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Matrices & Systems",
+        label: "{  Piecewise / Cases",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "f(x) = \\begin{cases}\n  x^2 & \\text{if } x \\ge 0 \\\\\n  -x & \\text{if } x < 0\n\\end{cases}",
+        display_block: true,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Matrices & Systems",
+        label: "align  Multi-line Derivation",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{align}\n  a &= b + c \\\\\n    &= d\n\\end{align}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Brackets & Accents",
+        label: "C(n,k)  Binomial",
+        preview: "",
+        pkgs: &["amsmath"],
+        latex: "\\binom{n}{k}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Brackets & Accents",
+        label: "( )  Auto Parentheses",
+        preview: "",
+        pkgs: &[],
+        latex: "\\left( \\frac{a}{b} \\right)",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Brackets & Accents",
+        label: "|x|  Absolute / Norm",
+        preview: "",
+        pkgs: &[],
+        latex: "\\left| x \\right|",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Brackets & Accents",
+        label: "v⃗  Vector",
+        preview: "",
+        pkgs: &[],
+        latex: "\\vec{v}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Brackets & Accents",
+        label: "x̄  Overline / Mean",
+        preview: "",
+        pkgs: &[],
+        latex: "\\bar{x}",
+        display_block: false,
+        standalone_env: false,
+    },
+    MathTemplate {
+        group: "Brackets & Accents",
+        label: "x̂  Hat",
+        preview: "",
+        pkgs: &[],
+        latex: "\\hat{x}",
+        display_block: false,
+        standalone_env: false,
+    },
+];
+
+const MATH_FORMULAS: &[MathTemplate] = &[
+    MathTemplate {
+        group: "Formulas",
+        label: "Quadratic Formula",
+        preview: "x = (-b ± √(b² - 4ac)) / 2a",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Pythagorean Theorem",
+        preview: "a² + b² = c²",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  a^2 + b^2 = c^2\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Binomial Expansion",
+        preview: "(a + b)ⁿ = Σ C(n,k) aⁿ⁻ᵏ bᵏ",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  (a + b)^n = \\sum_{k=0}^{n} \\binom{n}{k} a^{n-k} b^k\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Euler's Identity",
+        preview: "e^(iπ) + 1 = 0",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  e^{i\\pi} + 1 = 0\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Taylor Series",
+        preview: "f(x) = Σ f⁽ⁿ⁾(a)/n! · (x - a)ⁿ",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  f(x) = \\sum_{n=0}^{\\infty} \\frac{f^{(n)}(a)}{n!}(x - a)^n\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Normal / Gaussian PDF",
+        preview: "f(x) = 1/(σ√2π) exp(-½((x-μ)/σ)²)",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  f(x) = \\frac{1}{\\sigma\\sqrt{2\\pi}} \\exp\\!\\left(-\\frac{1}{2}\\left(\\frac{x - \\mu}{\\sigma}\\right)^2\\right)\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Bayes' Theorem",
+        preview: "P(A|B) = P(B|A)P(A) / P(B)",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  P(A \\mid B) = \\frac{P(B \\mid A)\\,P(A)}{P(B)}\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Arithmetic Mean & Std Dev",
+        preview: "x̄ = (1/n)Σxᵢ,  s = √(Σ(xᵢ - x̄)²/(n-1))",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  \\bar{x} = \\frac{1}{n}\\sum_{i=1}^{n} x_i, \\qquad s = \\sqrt{\\frac{1}{n-1}\\sum_{i=1}^{n}(x_i - \\bar{x})^2}\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Fourier Transform",
+        preview: "f̂(ω) = ∫ f(t) e^(-iωt) dt",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  \\hat{f}(\\omega) = \\int_{-\\infty}^{\\infty} f(t)\\,e^{-i\\omega t}\\,dt\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Derivative Definition",
+        preview: "f'(x) = lim(h→0) (f(x+h) - f(x)) / h",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  f'(x) = \\lim_{h \\to 0} \\frac{f(x + h) - f(x)}{h}\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Integration by Parts",
+        preview: "∫ u dv = uv - ∫ v du",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  \\int u\\,dv = uv - \\int v\\,du\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Softmax Function",
+        preview: "softmax(z)ᵢ = e^(zᵢ) / Σ e^(zⱼ)",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  \\operatorname{softmax}(z)_i = \\frac{e^{z_i}}{\\sum_{j=1}^{K} e^{z_j}}\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Mean Squared Error (MSE)",
+        preview: "MSE = (1/n) Σ (yᵢ - ŷᵢ)²",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  \\mathrm{MSE} = \\frac{1}{n}\\sum_{i=1}^{n}(y_i - \\hat{y}_i)^2\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Newton's Law of Gravitation",
+        preview: "F = G (m₁ m₂) / r²",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  F = G\\frac{m_1 m_2}{r^2}\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "Mass-Energy Equivalence",
+        preview: "E = mc²",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  E = mc^2\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+    MathTemplate {
+        group: "Formulas",
+        label: "System of Linear Equations",
+        preview: "{ a₁x + b₁y = c₁ ; a₂x + b₂y = c₂ }",
+        pkgs: &["amsmath"],
+        latex: "\n\\begin{equation}\n  \\begin{cases}\n    a_1 x + b_1 y = c_1 \\\\\n    a_2 x + b_2 y = c_2\n  \\end{cases}\n\\end{equation}\n",
+        display_block: true,
+        standalone_env: true,
+    },
+];
+
+const MATH_GREEK_LOWER: &[(&str, &str)] = &[
+    ("α", "\\alpha"),
+    ("β", "\\beta"),
+    ("γ", "\\gamma"),
+    ("δ", "\\delta"),
+    ("ε", "\\epsilon"),
+    ("ζ", "\\zeta"),
+    ("η", "\\eta"),
+    ("θ", "\\theta"),
+    ("κ", "\\kappa"),
+    ("λ", "\\lambda"),
+    ("μ", "\\mu"),
+    ("ν", "\\nu"),
+    ("ξ", "\\xi"),
+    ("π", "\\pi"),
+    ("ρ", "\\rho"),
+    ("σ", "\\sigma"),
+    ("τ", "\\tau"),
+    ("φ", "\\phi"),
+    ("χ", "\\chi"),
+    ("ψ", "\\psi"),
+    ("ω", "\\omega"),
+];
+
+const MATH_GREEK_UPPER: &[(&str, &str)] = &[
+    ("Γ", "\\Gamma"),
+    ("Δ", "\\Delta"),
+    ("Θ", "\\Theta"),
+    ("Λ", "\\Lambda"),
+    ("Ξ", "\\Xi"),
+    ("Π", "\\Pi"),
+    ("Σ", "\\Sigma"),
+    ("Φ", "\\Phi"),
+    ("Ψ", "\\Psi"),
+    ("Ω", "\\Omega"),
+];
+
+const MATH_SETS: &[(&str, &str)] = &[
+    ("ℝ", "\\mathbb{R}"),
+    ("ℤ", "\\mathbb{Z}"),
+    ("ℕ", "\\mathbb{N}"),
+    ("ℚ", "\\mathbb{Q}"),
+    ("ℂ", "\\mathbb{C}"),
+];
+
+const MATH_OPERATORS: &[(&str, &str)] = &[
+    ("±", "\\pm"),
+    ("∓", "\\mp"),
+    ("×", "\\times"),
+    ("÷", "\\div"),
+    ("·", "\\cdot"),
+    ("≤", "\\leq"),
+    ("≥", "\\geq"),
+    ("≠", "\\neq"),
+    ("≈", "\\approx"),
+    ("≡", "\\equiv"),
+    ("∝", "\\propto"),
+    ("∞", "\\infty"),
+    ("∂", "\\partial"),
+    ("∇", "\\nabla"),
+    ("∈", "\\in"),
+    ("∉", "\\notin"),
+    ("⊂", "\\subset"),
+    ("⊆", "\\subseteq"),
+    ("∪", "\\cup"),
+    ("∩", "\\cap"),
+    ("∅", "\\emptyset"),
+    ("∀", "\\forall"),
+    ("∃", "\\exists"),
+    ("¬", "\\neg"),
+    ("∧", "\\land"),
+    ("∨", "\\lor"),
+];
+
+const MATH_ARROWS: &[(&str, &str)] = &[
+    ("→", "\\rightarrow"),
+    ("←", "\\leftarrow"),
+    ("↔", "\\leftrightarrow"),
+    ("⇒", "\\Rightarrow"),
+    ("⇐", "\\Leftarrow"),
+    ("⇔", "\\Leftrightarrow"),
+    ("↦", "\\mapsto"),
+    ("↑", "\\uparrow"),
+    ("↓", "\\downarrow"),
+    ("⊥", "\\perp"),
+    ("∥", "\\parallel"),
+    ("∠", "\\angle"),
+    ("°", "^\\circ"),
+    ("∘", "\\circ"),
+];
+
+fn is_math_env_name(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"equation"
+            | b"equation*"
+            | b"align"
+            | b"align*"
+            | b"gather"
+            | b"gather*"
+            | b"multline"
+            | b"multline*"
+            | b"flalign"
+            | b"flalign*"
+            | b"eqnarray"
+            | b"eqnarray*"
+            | b"math"
+            | b"displaymath"
+    )
+}
+
+fn is_in_math_mode(text: &str, cursor_char: usize) -> bool {
+    let byte_end = text
+        .char_indices()
+        .nth(cursor_char)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let b = &text.as_bytes()[..byte_end];
+    let n = b.len();
+    let mut i = 0;
+    let mut in_dollar = false;
+    let mut in_ddollar = false;
+    let mut in_paren = false;
+    let mut in_bracket = false;
+    let mut env_depth: usize = 0;
+
+    while i < n {
+        if b[i] == b'%' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'\\' {
+            if i + 1 < n {
+                match b[i + 1] {
+                    b'\\' | b'$' | b'%' => {
+                        i += 2;
+                        continue;
+                    }
+                    b'(' => {
+                        in_paren = true;
+                        i += 2;
+                        continue;
+                    }
+                    b')' => {
+                        in_paren = false;
+                        i += 2;
+                        continue;
+                    }
+                    b'[' => {
+                        in_bracket = true;
+                        i += 2;
+                        continue;
+                    }
+                    b']' => {
+                        in_bracket = false;
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if b[i..].starts_with(b"\\begin{") {
+                    let start = i + 7;
+                    if let Some(rel_end) = b[start..].iter().take(32).position(|&c| c == b'}') {
+                        if is_math_env_name(&b[start..start + rel_end]) {
+                            env_depth += 1;
+                        }
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                } else if b[i..].starts_with(b"\\end{") {
+                    let start = i + 5;
+                    if let Some(rel_end) = b[start..].iter().take(32).position(|&c| c == b'}') {
+                        if is_math_env_name(&b[start..start + rel_end]) {
+                            env_depth = env_depth.saturating_sub(1);
+                        }
+                        i = start + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'$' {
+            if i + 1 < n && b[i + 1] == b'$' {
+                in_ddollar = !in_ddollar;
+                i += 2;
+            } else {
+                in_dollar = !in_dollar;
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    in_dollar || in_ddollar || in_paren || in_bracket || env_depth > 0
 }

@@ -5,6 +5,7 @@ use eframe::egui::{FontFamily, FontId};
 /// Build a syntax-highlighted LayoutJob for LaTeX source text.
 pub fn highlight_latex(text: &str, pal: ThemePalette, font_size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
+    job.text.reserve(text.len());
     let font_id = FontId::new(font_size, FontFamily::Monospace);
 
     let normal = TextFormat { font_id: font_id.clone(), color: pal.text, ..Default::default() };
@@ -83,8 +84,7 @@ pub fn highlight_latex(text: &str, pal: ThemePalette, font_size: f32) -> LayoutJ
             if c == b'\n' {
                 in_math = false;
             }
-            let ch_len = text[i..].chars().next().map_or(1, |ch| ch.len_utf8());
-            i += ch_len;
+            i += 1;
         }
         let fmt = if in_math { math_fmt.clone() } else { normal.clone() };
         job.append(&text[start..i], 0.0, fmt);

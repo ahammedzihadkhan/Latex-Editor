@@ -36,9 +36,27 @@ You have FULL ACCESS and permission to inspect, debug, and edit ALL files and ch
 All chapters, frontmatter, abstract, abbreviations, tables, appendices, and references are provided in <file name=\"...\"> blocks. \
 You MUST read and analyze these files directly to answer questions and debug errors. \
 NEVER tell the user that a file is missing or that you lack permission. NEVER ask the user to open or paste file contents, because all project files are already provided to you. \
-When the user asks you to fix, debug, or edit one or more project files, output the complete updated content for each modified file inside an <edit file=\"relative/path.tex\">...</edit> block (one block per file). \
+When the user asks you to fix, debug, or edit existing project files, prefer targeted edits using <replace file=\"relative/path.tex\"><find>exact existing lines</find><with>replacement lines</with></replace>, or output the complete updated file inside <edit file=\"relative/path.tex\">...</edit>. \
 For small inline snippets, you may also use a ```latex fenced block. \
 Keep answers direct, academic, and practical.";
+
+const AGENT_SYSTEM: &str = "You are the interactive LaTeX Coding & Debugging Agent inside inkTeX. \
+You operate in a continuous multi-turn workflow with FULL ACCESS to project files provided in <file name=\"...\"> blocks, optional <selection>, <compile_errors>, and <compile_log_tail>. \
+Rules for every turn:\n\
+1. Start with a concise Diagnosis / Plan (1-3 sentences) identifying the root cause and what you will change. NEVER paste entire files as markdown code blocks.\n\
+2. For edits to existing files, prefer targeted search-and-replace blocks:\n\
+<replace file=\"relative/path.tex\">\n\
+<find>\n\
+exact lines from the file (include 2-3 context lines so it is unique)\n\
+</find>\n\
+<with>\n\
+updated lines\n\
+</with>\n\
+</replace>\n\
+You may put multiple <find>...</find><with>...</with> pairs inside one <replace> block or emit multiple <replace> blocks across files.\n\
+3. Use <edit file=\"relative/path.tex\">\n...\n</edit> only when creating a new file or doing a complete rewrite of a short file.\n\
+4. Preserve existing \\cite, \\ref, and \\label keys unless fixing broken ones. Never invent citations, data, or non-existent packages.\n\
+5. End with a short 1-sentence summary of the changes made so the user can give follow-up instructions next turn.";
 
 /// "Help me write" (like Gemini in Google Docs): writes at the cursor or rewrites a selection, given nearby text.
 pub const WRITE_SYSTEM: &str = "You are the writing assistant inside a LaTeX editor, like Help me write in Google Docs. \
@@ -49,14 +67,31 @@ existing \\cite, \\ref and \\label commands; never invent citations, data or res
 
 pub const CLAUDE_MODELS: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
 pub const GEMINI_MODELS: &[&str] = &[
-    "gemini-4-hydrogen",
-    "gemini-4-neon",
-    "gemini-4-argon",
-    "gemini-4-carbon",
     "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-4-hydrogen",
     "gemini-pro-latest",
 ];
+
+fn gemini_candidates(picked: String) -> Vec<String> {
+    let mut candidates = vec![picked];
+    for fb in [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-3.8-flash",
+        "gemini-flash-latest",
+        "gemini-4-hydrogen",
+    ] {
+        if !candidates.contains(&fb.to_string()) {
+            candidates.push(fb.to_string());
+        }
+    }
+    candidates
+}
 
 /// Models offered in the picker: the env choice first, then the known ones.
 pub fn model_list(var: &str, known: &[&str]) -> Vec<String> {
@@ -151,15 +186,46 @@ fn newest_pdf(dir: &Path) -> Option<(PathBuf, u64)> {
 
 /// Past builds in `<project>/.history`, named `<unix secs>-<file>.pdf`; newest first.
 pub fn history(root: &Path) -> Vec<(String, u64)> {
-    let mut v: Vec<(String, u64)> = fs::read_dir(root.join(".history")).into_iter().flatten().flatten()
+    history_with_sizes(root).into_iter().map(|(n, s, _)| (n, s)).collect()
+}
+
+/// Past builds in `<project>/.history` with byte sizes `(filename, unix_secs, bytes)`, newest first.
+pub fn history_with_sizes(root: &Path) -> Vec<(String, u64, u64)> {
+    let mut v: Vec<(String, u64, u64)> = fs::read_dir(root.join(".history")).into_iter().flatten().flatten()
         .filter_map(|e| {
             let n = e.file_name().to_string_lossy().to_string();
+            if !n.to_lowercase().ends_with(".pdf") {
+                return None;
+            }
             let secs = n.split_once('-')?.0.parse().ok()?;
-            Some((n, secs))
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            Some((n, secs, size))
         })
         .collect();
     v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
     v
+}
+
+/// Delete specific PDF history snapshots in `<project>/.history`, returning `(deleted_count, freed_bytes)`.
+pub fn delete_history_files(root: &Path, names: &[String]) -> Result<(usize, u64), String> {
+    let hist_dir = root.join(".history");
+    let mut deleted = 0usize;
+    let mut freed = 0u64;
+    for name in names {
+        let mut comps = Path::new(name).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) if name.to_lowercase().ends_with(".pdf") => {}
+            _ => return Err(format!("Invalid history filename: {name}")),
+        }
+        let target = hist_dir.join(name);
+        if target.is_file() {
+            let sz = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+            fs::remove_file(&target).map_err(|e| e.to_string())?;
+            deleted += 1;
+            freed += sz;
+        }
+    }
+    Ok((deleted, freed))
 }
 
 /// Keep a copy of a successful build; only the newest HISTORY_KEEP copies stay, to bound disk use.
@@ -218,8 +284,8 @@ fn compute_edit_hunk(old_text: &str, new_text: &str) -> (usize, usize, usize, Ve
 
     let mut diff = Vec::new();
     let ctx_before = prefix.saturating_sub(2);
-    for i in ctx_before..prefix {
-        diff.push(format!("  {:>4} | {}", i + 1, old_lines[i]));
+    for (i, line) in old_lines.iter().enumerate().take(prefix).skip(ctx_before) {
+        diff.push(format!("  {:>4} | {line}", i + 1));
     }
     for (idx, l) in old_lines[prefix..old_end].iter().take(20).enumerate() {
         diff.push(format!("- {:>4} | {}", prefix + idx + 1, l));
@@ -234,10 +300,218 @@ fn compute_edit_hunk(old_text: &str, new_text: &str) -> (usize, usize, usize, Ve
         diff.push(format!("+  ... ({} more added lines)", added - 20));
     }
     let ctx_after_end = (new_end + 2).min(new_lines.len());
-    for i in new_end..ctx_after_end {
-        diff.push(format!("  {:>4} | {}", i + 1, new_lines[i]));
+    for (i, line) in new_lines.iter().enumerate().take(ctx_after_end).skip(new_end) {
+        diff.push(format!("  {:>4} | {line}", i + 1));
     }
     (first_line, added, removed, diff)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+/// Line-numbered LCS unified diff between `old_text` and `new_text`, returning `(added, removed, lines)`.
+pub fn compute_line_diff(old_text: &str, new_text: &str) -> (usize, usize, Vec<DiffLine>) {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    if old_lines == new_lines {
+        return (0, 0, vec![]);
+    }
+
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while prefix + suffix < min_len
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_end = old_lines.len() - suffix;
+    let new_end = new_lines.len() - suffix;
+    let old_mid = &old_lines[prefix..old_end];
+    let new_mid = &new_lines[prefix..new_end];
+
+    let mut raw: Vec<DiffLine> = Vec::new();
+    let ctx_before = prefix.saturating_sub(3);
+    if ctx_before > 0 {
+        raw.push(DiffLine {
+            kind: DiffLineKind::Context,
+            old_line: None,
+            new_line: None,
+            text: "...".into(),
+        });
+    }
+    for (i, line) in old_lines.iter().enumerate().take(prefix).skip(ctx_before) {
+        raw.push(DiffLine {
+            kind: DiffLineKind::Context,
+            old_line: Some(i + 1),
+            new_line: Some(i + 1),
+            text: (*line).to_string(),
+        });
+    }
+
+    let (m, n) = (old_mid.len(), new_mid.len());
+    let mut mid_ops: Vec<DiffLine> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    if m * n <= 250_000 {
+        let w = n + 1;
+        let mut dp = vec![0u32; (m + 1) * w];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * w + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * w + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * w + j].max(dp[i * w + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                mid_ops.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(prefix + i + 1),
+                    new_line: Some(prefix + j + 1),
+                    text: old_mid[i].to_string(),
+                });
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * w + j] >= dp[i * w + (j + 1)] {
+                mid_ops.push(DiffLine {
+                    kind: DiffLineKind::Removed,
+                    old_line: Some(prefix + i + 1),
+                    new_line: None,
+                    text: old_mid[i].to_string(),
+                });
+                removed += 1;
+                i += 1;
+            } else {
+                mid_ops.push(DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(prefix + j + 1),
+                    text: new_mid[j].to_string(),
+                });
+                added += 1;
+                j += 1;
+            }
+        }
+        while i < m {
+            mid_ops.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(prefix + i + 1),
+                new_line: None,
+                text: old_mid[i].to_string(),
+            });
+            removed += 1;
+            i += 1;
+        }
+        while j < n {
+            mid_ops.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(prefix + j + 1),
+                text: new_mid[j].to_string(),
+            });
+            added += 1;
+            j += 1;
+        }
+    } else {
+        for (i, line) in old_mid.iter().enumerate() {
+            mid_ops.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(prefix + i + 1),
+                new_line: None,
+                text: (*line).to_string(),
+            });
+            removed += 1;
+        }
+        for (j, line) in new_mid.iter().enumerate() {
+            mid_ops.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(prefix + j + 1),
+                text: (*line).to_string(),
+            });
+            added += 1;
+        }
+    }
+
+    // Collapse long runs of unchanged context inside large multi-hunk diffs
+    let mut k = 0;
+    while k < mid_ops.len() {
+        if mid_ops[k].kind == DiffLineKind::Context {
+            let start = k;
+            while k < mid_ops.len() && mid_ops[k].kind == DiffLineKind::Context {
+                k += 1;
+            }
+            if k - start > 8 {
+                raw.extend(mid_ops[start..start + 3].iter().cloned());
+                raw.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: None,
+                    new_line: None,
+                    text: "...".into(),
+                });
+                raw.extend(mid_ops[k - 3..k].iter().cloned());
+            } else {
+                raw.extend(mid_ops[start..k].iter().cloned());
+            }
+        } else {
+            raw.push(mid_ops[k].clone());
+            k += 1;
+        }
+    }
+
+    let ctx_after_end = (new_end + 3).min(new_lines.len());
+    for (i, line) in new_lines.iter().enumerate().take(ctx_after_end).skip(new_end) {
+        let old_ln = old_end + (i - new_end) + 1;
+        raw.push(DiffLine {
+            kind: DiffLineKind::Context,
+            old_line: Some(old_ln),
+            new_line: Some(i + 1),
+            text: (*line).to_string(),
+        });
+    }
+    if ctx_after_end < new_lines.len() {
+        raw.push(DiffLine {
+            kind: DiffLineKind::Context,
+            old_line: None,
+            new_line: None,
+            text: "...".into(),
+        });
+    }
+
+    (added, removed, raw)
+}
+
+pub fn load_chat_sessions(root: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(root.join(".history").join("ai_chats.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_chat_sessions(root: &Path, val: &Value) {
+    let dir = root.join(".history");
+    if fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::write(dir.join("ai_chats.json"), val.to_string());
+    }
 }
 
 /// Record a file change into `<project>/.history/edits.json` when content actually changed.
@@ -742,36 +1016,229 @@ pub fn start_google_oauth_login(client_id: &str, client_secret: &str) -> Result<
     Ok(email)
 }
 
-/// Extract all `<edit file="path">...content...</edit>` blocks from an AI response.
-pub fn parse_file_edits(text: &str) -> Vec<(String, String)> {
-    let mut out = vec![];
-    let mut rest = text;
-    while let Some(start) = rest.find("<edit ") {
-        let after_tag = &rest[start + 6..];
-        let Some(gt) = after_tag.find('>') else { break };
-        let attrs = &after_tag[..gt];
-        let file = attrs
-            .split("file=")
-            .nth(1)
-            .and_then(|s| s.trim_start().strip_prefix('"'))
-            .and_then(|s| s.split('"').next())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let body_start = &after_tag[gt + 1..];
-        let Some(end) = body_start.find("</edit>") else { break };
-        let content = body_start[..end]
-            .strip_prefix("\r\n")
-            .or_else(|| body_start[..end].strip_prefix('\n'))
-            .unwrap_or(&body_start[..end])
-            .trim_end()
-            .to_string();
-        if !file.is_empty() {
-            out.push((file, format!("{content}\n")));
+#[cfg(test)]
+fn parse_file_edits(text: &str) -> Vec<(String, String)> {
+    parse_ai_actions(text)
+        .into_iter()
+        .filter_map(|a| match a.kind {
+            AiEditKind::FullFile(c) => Some((a.file, c)),
+            AiEditKind::Replace { .. } => None,
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AiEditKind {
+    Replace { hunks: Vec<(String, String)> },
+    FullFile(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiFileAction {
+    pub file: String,
+    pub kind: AiEditKind,
+}
+
+fn next_ai_tag(rest: &str) -> Option<(usize, bool)> {
+    match (rest.find("<replace "), rest.find("<edit ")) {
+        (Some(r), Some(e)) => Some(if r < e { (r, true) } else { (e, false) }),
+        (Some(r), None) => Some((r, true)),
+        (None, Some(e)) => Some((e, false)),
+        (None, None) => None,
+    }
+}
+
+fn tag_bounds(is_rep: bool) -> (&'static str, &'static str) {
+    if is_rep {
+        ("<replace ", "</replace>")
+    } else {
+        ("<edit ", "</edit>")
+    }
+}
+
+fn extract_file_attr(attrs: &str) -> String {
+    let Some(after) = attrs.split("file=").nth(1) else {
+        return String::new();
+    };
+    let trimmed = after.trim_start();
+    let raw = if let Some(s) = trimmed.strip_prefix('"') {
+        s.split('"').next().unwrap_or("")
+    } else if let Some(s) = trimmed.strip_prefix('\'') {
+        s.split('\'').next().unwrap_or("")
+    } else {
+        ""
+    };
+    raw.trim().replace('\\', "/")
+}
+
+fn strip_tag_edges(s: &str) -> String {
+    let s = s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')).unwrap_or(s);
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s).to_string()
+}
+
+fn parse_replace_hunks(body: &str) -> Vec<(String, String)> {
+    let mut hunks = Vec::new();
+    let mut rest = body;
+    while let Some(f_start) = rest.find("<find>") {
+        let after_f = &rest[f_start + "<find>".len()..];
+        let Some(f_end) = after_f.find("</find>") else { break };
+        let find_txt = strip_tag_edges(&after_f[..f_end]);
+        let after_find = &after_f[f_end + "</find>".len()..];
+        let Some(w_start) = after_find.find("<with>") else { break };
+        let after_w = &after_find[w_start + "<with>".len()..];
+        let Some(w_end) = after_w.find("</with>") else { break };
+        let with_txt = strip_tag_edges(&after_w[..w_end]);
+        if !find_txt.is_empty() {
+            hunks.push((find_txt, with_txt));
         }
-        rest = &body_start[end + "</edit>".len()..];
+        rest = &after_w[w_end + "</with>".len()..];
+    }
+    hunks
+}
+
+/// Extract ordered `<replace file="...">` and `<edit file="...">` actions from an AI response.
+pub fn parse_ai_actions(text: &str) -> Vec<AiFileAction> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some((pos, is_rep)) = next_ai_tag(rest) {
+        let (open_tag, close_tag) = tag_bounds(is_rep);
+        let after_tag = &rest[pos + open_tag.len()..];
+        let Some(gt) = after_tag.find('>') else { break };
+        let file = extract_file_attr(&after_tag[..gt]);
+        let body_start = &after_tag[gt + 1..];
+        let Some(end) = body_start.find(close_tag) else { break };
+        let body = &body_start[..end];
+        if !file.is_empty() {
+            if is_rep {
+                let hunks = parse_replace_hunks(body);
+                if !hunks.is_empty() {
+                    out.push(AiFileAction { file, kind: AiEditKind::Replace { hunks } });
+                }
+            } else {
+                let content = body.strip_prefix("\r\n").or_else(|| body.strip_prefix('\n')).unwrap_or(body).trim_end();
+                out.push(AiFileAction { file, kind: AiEditKind::FullFile(format!("{content}\n")) });
+            }
+        }
+        rest = &body_start[end + close_tag.len()..];
     }
     out
+}
+
+fn replace_line_slice(src: &str, find: &str, with: &str, trim_both: bool) -> Option<String> {
+    let src_lines: Vec<&str> = src.lines().collect();
+    let find_lines: Vec<&str> = find.lines().collect();
+    if find_lines.is_empty() || find_lines.len() > src_lines.len() {
+        return None;
+    }
+    let eq = |a: &str, b: &str| {
+        if trim_both { a.trim() == b.trim() } else { a.trim_end() == b.trim_end() }
+    };
+    let matches: Vec<usize> = (0..=src_lines.len() - find_lines.len())
+        .filter(|&i| (0..find_lines.len()).all(|k| eq(src_lines[i + k], find_lines[k])))
+        .collect();
+    let idx = if trim_both {
+        if matches.len() == 1 { matches[0] } else { return None }
+    } else {
+        *matches.first()?
+    };
+    let mut out_lines: Vec<String> = Vec::with_capacity(src_lines.len());
+    out_lines.extend(src_lines[..idx].iter().map(|s| (*s).to_string()));
+    if !with.is_empty() {
+        out_lines.extend(with.lines().map(|s| s.to_string()));
+    }
+    out_lines.extend(src_lines[idx + find_lines.len()..].iter().map(|s| (*s).to_string()));
+    let mut joined = out_lines.join("\n");
+    if src.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    Some(joined)
+}
+
+/// Apply one `AiFileAction` to `existing` file text (or `None` if new file).
+pub fn apply_ai_action_to_text(existing: Option<&str>, action: &AiFileAction) -> Result<String, String> {
+    match &action.kind {
+        AiEditKind::FullFile(content) => Ok(content.clone()),
+        AiEditKind::Replace { hunks } => {
+            let src = existing.ok_or_else(|| format!("File '{}' does not exist for <replace>", action.file))?;
+            let had_trailing_nl = src.ends_with('\n');
+            let mut cur = src.replace("\r\n", "\n");
+            for (find_raw, with_raw) in hunks {
+                let find_norm = find_raw.replace("\r\n", "\n");
+                let with_norm = with_raw.replace("\r\n", "\n");
+                if let Some(pos) = cur.find(&find_norm) {
+                    let mut next = String::with_capacity(cur.len() + with_norm.len());
+                    next.push_str(&cur[..pos]);
+                    next.push_str(&with_norm);
+                    next.push_str(&cur[pos + find_norm.len()..]);
+                    cur = next;
+                } else if let Some(next) = replace_line_slice(&cur, &find_norm, &with_norm, false) {
+                    cur = next;
+                } else if let Some(next) = replace_line_slice(&cur, &find_norm, &with_norm, true) {
+                    cur = next;
+                } else {
+                    return Err(format!("Could not locate target lines in '{}'", action.file));
+                }
+            }
+            if had_trailing_nl && !cur.ends_with('\n') {
+                cur.push('\n');
+            }
+            Ok(cur)
+        }
+    }
+}
+
+/// Remove completed and in-flight `<edit ...>` and `<replace ...>` XML blocks from chat display text.
+pub fn strip_edit_blocks_for_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((pos, is_rep)) = next_ai_tag(rest) {
+        out.push_str(&rest[..pos]);
+        let (_, close_tag) = tag_bounds(is_rep);
+        let after = &rest[pos..];
+        let Some(end) = after.find(close_tag) else {
+            rest = "";
+            break;
+        };
+        rest = &after[end + close_tag.len()..];
+    }
+    out.push_str(rest);
+
+    let mut collapsed = String::with_capacity(out.len());
+    let mut nl_run = 0usize;
+    for ch in out.chars() {
+        if ch == '\n' {
+            nl_run += 1;
+            if nl_run <= 2 {
+                collapsed.push(ch);
+            }
+        } else {
+            nl_run = 0;
+            collapsed.push(ch);
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+/// Return target filename(s) currently being streamed in an unclosed `<edit>` or `<replace>` tag.
+pub fn in_progress_edit_files(text: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut rest = text;
+    while let Some((pos, is_rep)) = next_ai_tag(rest) {
+        let (open_tag, close_tag) = tag_bounds(is_rep);
+        let after = &rest[pos + open_tag.len()..];
+        let Some(gt) = after.find('>') else { break };
+        let file = extract_file_attr(&after[..gt]);
+        let body = &after[gt + 1..];
+        if let Some(end) = body.find(close_tag) {
+            rest = &body[end + close_tag.len()..];
+        } else {
+            if !file.is_empty() {
+                files.push(file);
+            }
+            break;
+        }
+    }
+    files
 }
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -870,7 +1337,7 @@ pub fn strip_fences(t: &str) -> String {
     let s = t.trim();
     if s.len() > 6 && s.starts_with("```") && s.ends_with("```") {
         if let Some(nl) = s.find('\n') {
-            if nl + 1 <= s.len() - 3 {
+            if nl < s.len() - 3 {
                 let inner = &s[nl + 1..s.len() - 3];
                 return inner.strip_suffix('\n').unwrap_or(inner).to_string();
             }
@@ -993,12 +1460,45 @@ fn compile_cmd(file: &str) -> Result<(PathBuf, Vec<String>), String> {
 
 /// SyncTeX: the project file and line under a point on a PDF page; `x`, `y` are PDF points from the page's top-left.
 pub fn synctex(root: &Path, pdf: &str, page: u32, x: f64, y: f64) -> Result<Value, String> {
-    let gz = fs::File::open(safe_path(root, pdf)?.with_extension("synctex.gz"))
+    let mut gz_path = safe_path(root, pdf)?.with_extension("synctex.gz");
+    if !gz_path.is_file() {
+        let norm = pdf.replace('\\', "/");
+        if let Some(hist_name) = norm.strip_prefix(".history/") {
+            let base = hist_name.split_once('-').map_or(hist_name, |(_, r)| r);
+            let candidate = root.join(base).with_extension("synctex.gz");
+            if candidate.is_file() {
+                gz_path = candidate;
+            }
+        }
+    }
+    let gz = fs::File::open(gz_path)
         .map_err(|_| "No position data for this PDF yet. Recompile, then double-click again.")?;
     let mut text = String::new();
     flate2::read::GzDecoder::new(gz).read_to_string(&mut text).map_err(|e| e.to_string())?;
     let (file, line) = synctex_find(&text, &root.to_string_lossy(), page, x, y).ok_or("No LaTeX line found at that spot.")?;
     Ok(json!({"file": file, "line": line}))
+}
+
+/// Forward SyncTeX: find the `(page, x, y, w, h)` in PDF points for a source `file` and 1-based `line`.
+pub fn synctex_forward(root: &Path, pdf: &str, file: &str, line: usize) -> Result<Value, String> {
+    let mut gz_path = safe_path(root, pdf)?.with_extension("synctex.gz");
+    if !gz_path.is_file() {
+        let norm = pdf.replace('\\', "/");
+        if let Some(hist_name) = norm.strip_prefix(".history/") {
+            let base = hist_name.split_once('-').map_or(hist_name, |(_, r)| r);
+            let candidate = root.join(base).with_extension("synctex.gz");
+            if candidate.is_file() {
+                gz_path = candidate;
+            }
+        }
+    }
+    let gz = fs::File::open(gz_path)
+        .map_err(|_| "No position data for this PDF yet. Recompile first.")?;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz).read_to_string(&mut text).map_err(|e| e.to_string())?;
+    let (page, x, y, w, h) = synctex_find_pdf(&text, &root.to_string_lossy(), file, line as u32)
+        .ok_or("No PDF location found for that line.")?;
+    Ok(json!({"page": page, "x": x, "y": y, "w": w, "h": h}))
 }
 
 /// One SyncTeX box/glue/kern record: (kind, file tag, line, h, v, width, height, depth), lengths in sp.
@@ -1067,6 +1567,65 @@ fn synctex_find(text: &str, root: &str, page: u32, x: f64, y: f64) -> Option<(St
         recs.iter().filter(ours).min_by(|a, c| d(a).total_cmp(&d(c)))
     })?;
     Some((files[&best.1].clone(), best.2))
+}
+
+fn synctex_find_pdf(text: &str, root: &str, target_file: &str, target_line: u32) -> Option<(u32, f64, f64, f64, f64)> {
+    let root = root.replace('\\', "/").trim_end_matches('/').to_string() + "/";
+    let target = target_file.replace('\\', "/").trim_start_matches("./").to_string();
+    let suffix = format!("/{target}");
+    let mut target_tags: HashSet<u32> = HashSet::new();
+    let (mut unit, mut mag, mut page) = (1.0, 1000.0, 0u32);
+    let mut best: Option<(u32, u8, u32, SyncRec)> = None; // (line_diff, kind_rank, page, rec)
+
+    for l in text.lines() {
+        if let Some((tag, path)) = l.strip_prefix("Input:").and_then(|r| r.split_once(':')) {
+            let p = path.replace('\\', "/");
+            let rel = match p.get(..root.len()) {
+                Some(head) if head.eq_ignore_ascii_case(&root) => &p[root.len()..],
+                _ => p.trim_start_matches("./"),
+            };
+            if rel.eq_ignore_ascii_case(&target)
+                || rel.to_lowercase().ends_with(&suffix.to_lowercase())
+            {
+                if let Ok(t) = tag.parse::<u32>() {
+                    target_tags.insert(t);
+                }
+            }
+        } else if let Some(u) = l.strip_prefix("Unit:") {
+            unit = u.parse().unwrap_or(1.0);
+        } else if let Some(m) = l.strip_prefix("Magnification:") {
+            mag = m.parse().unwrap_or(1000.0);
+        } else if let Some(rest) = l.strip_prefix('{') {
+            if let Ok(pg) = rest.parse::<u32>() {
+                page = pg;
+            }
+        } else if l.starts_with('}') {
+            page = 0;
+        } else if page > 0 && !target_tags.is_empty() {
+            if let Some(rec) = sync_rec(l) {
+                if rec.2 > 0 && target_tags.contains(&rec.1) {
+                    let diff = rec.2.abs_diff(target_line);
+                    if diff <= 12 {
+                        let kind_rank = if rec.0 == b'(' && rec.5 > 0.0 { 0 } else if rec.0 != b'[' { 1 } else { 2 };
+                        let better = best.as_ref().is_none_or(|(bd, br, _, brec)| {
+                            (diff, kind_rank, rec.5 <= 0.0) < (*bd, *br, brec.5 <= 0.0)
+                        });
+                        if better {
+                            best = Some((diff, kind_rank, page, rec));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (_, _, pg, rec) = best?;
+    let sp = 65781.76 / (unit * mag / 1000.0);
+    let x = (rec.3 / sp).max(0.0);
+    let h_pt = ((rec.6 + rec.7) / sp).clamp(11.0, 48.0);
+    let y = ((rec.4 - rec.6.max(9.0 * sp)) / sp).max(0.0);
+    let w = if rec.5 > 0.0 { (rec.5 / sp).max(24.0) } else { 180.0 };
+    Some((pg, x, y, w, h_pt))
 }
 
 fn tail(s: &str, n: usize) -> &str {
@@ -1142,13 +1701,8 @@ pub fn ask_ai(b: &Value) -> Result<String, String> {
         }
         "gemini" => {
             let auth = get_gemini_auth()?;
-            let picked = model_of(b, "GEMINI_MODEL", "gemini-4-hydrogen")?;
-            let mut candidates = vec![picked];
-            for fb in ["gemini-3.8-flash", "gemini-flash-latest", "gemini-4-hydrogen"] {
-                if !candidates.contains(&fb.to_string()) {
-                    candidates.push(fb.to_string());
-                }
-            }
+            let picked = model_of(b, "GEMINI_MODEL", "gemini-3.8-flash")?;
+            let candidates = gemini_candidates(picked);
             let mut last_err = String::new();
             let mut res_text = None;
             for m in candidates {
@@ -1170,7 +1724,7 @@ pub fn ask_ai(b: &Value) -> Result<String, String> {
                     Err(e) => { last_err = e; }
                 }
             }
-            res_text.ok_or_else(|| last_err)?
+            res_text.ok_or(last_err)?
         }
         "ollama" => {
             let model = b["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("llama3.2");
@@ -1221,7 +1775,7 @@ fn push_str(block: &mut Value, key: &str, t: &str) {
 fn claude_echo(blocks: Vec<Value>) -> Vec<Value> {
     let cut = blocks.iter().rposition(|b| b["type"] == "fallback");
     blocks.into_iter().enumerate()
-        .filter(|(i, b)| cut.map_or(true, |c| *i >= c || b["type"] == "text"))
+        .filter(|(i, b)| cut.is_none_or(|c| *i >= c || b["type"] == "text"))
         .map(|(_, b)| b).collect()
 }
 
@@ -1230,9 +1784,16 @@ fn claude_echo(blocks: Vec<Value>) -> Vec<Value> {
 /// (Claude's blocks verbatim, thinking included; plain text for the others).
 pub fn chat_stream(b: &Value, emit: Emit) -> Result<Value, String> {
     let msgs = b["messages"].as_array().filter(|m| !m.is_empty()).ok_or("no messages")?;
+    let system = if b["mode"].as_str() == Some("agent") { AGENT_SYSTEM } else { CHAT_SYSTEM };
     let text_of = |m: &Value| m["text"].as_str().or(m["content"].as_str()).unwrap_or("").to_string();
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(300)).build();
-    let out = |e: std::io::Error| format!("browser disconnected: {e}");
+    let out = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            "Stopped".to_string()
+        } else {
+            format!("browser disconnected: {e}")
+        }
+    };
     match b["provider"].as_str().unwrap_or("") {
         "claude" => {
             let key = get_claude_key()?;
@@ -1248,7 +1809,7 @@ pub fn chat_stream(b: &Value, emit: Emit) -> Result<Value, String> {
                     .set("x-api-key", &key)
                     .set("anthropic-version", "2026-10-21")
                     .set("anthropic-beta", "server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01"),
-                for_model(json!({"model": model, "max_tokens": 32000, "stream": true, "system": CHAT_SYSTEM, "fallbacks": "default",
+                for_model(json!({"model": model, "max_tokens": 32000, "stream": true, "system": system, "fallbacks": "default",
                        "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
                        "output_config": {"effort": "medium"}, "messages": messages}), &model),
             )?;
@@ -1286,13 +1847,8 @@ pub fn chat_stream(b: &Value, emit: Emit) -> Result<Value, String> {
         }
         "gemini" => {
             let auth = get_gemini_auth()?;
-            let picked = model_of(b, "GEMINI_MODEL", "gemini-4-hydrogen")?;
-            let mut candidates = vec![picked];
-            for fb in ["gemini-3.8-flash", "gemini-flash-latest", "gemini-4-hydrogen"] {
-                if !candidates.contains(&fb.to_string()) {
-                    candidates.push(fb.to_string());
-                }
-            }
+            let picked = model_of(b, "GEMINI_MODEL", "gemini-3.8-flash")?;
+            let candidates = gemini_candidates(picked);
             let contents: Vec<Value> = msgs.iter().map(|m| json!({"role": if m["role"] == "assistant" { "model" } else { "user" }, "parts": [{"text": text_of(m)}]})).collect();
             let mut stream_res = Err("Gemini request failed".to_string());
             for m in candidates {
@@ -1303,7 +1859,7 @@ pub fn chat_stream(b: &Value, emit: Emit) -> Result<Value, String> {
                 };
                 let call = open_stream(
                     req,
-                    json!({"system_instruction": {"parts": [{"text": CHAT_SYSTEM}]}, "contents": contents.clone()}),
+                    json!({"system_instruction": {"parts": [{"text": system}]}, "contents": contents.clone()}),
                 );
                 match call {
                     Ok(lines) => { stream_res = Ok(lines); break; }
@@ -1325,7 +1881,7 @@ pub fn chat_stream(b: &Value, emit: Emit) -> Result<Value, String> {
         }
         "ollama" => {
             let model = b["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("llama3.2");
-            let messages: Vec<Value> = std::iter::once(json!({"role": "system", "content": CHAT_SYSTEM}))
+            let messages: Vec<Value> = std::iter::once(json!({"role": "system", "content": system}))
                 .chain(msgs.iter().map(|m| json!({"role": if m["role"] == "assistant" { "assistant" } else { "user" }, "content": text_of(m)})))
                 .collect();
             let lines = open_stream(agent.post(&format!("{}/api/chat", ollama_url())), json!({"model": model, "messages": messages, "stream": true}))
@@ -1431,7 +1987,7 @@ pub fn inject_project_context(root: &Path, b: &mut Value) {
             break;
         }
         let tag = format!("<file name=\"{}\"", rel);
-        let already_present = b["messages"].as_array().map_or(false, |arr| {
+        let already_present = b["messages"].as_array().is_some_and(|arr| {
             arr.iter().any(|m| {
                 let t = m["text"].as_str().or(m["content"].as_str()).unwrap_or("");
                 t.contains(&tag)
@@ -1644,6 +2200,20 @@ mod tests {
     }
 
     #[test]
+    fn synctex_forward_finds_pdf_spot() {
+        let t = "SyncTeX Version:1\nInput:1:C:\\proj\\main.tex\nInput:2:C:\\proj\\chapters/intro.tex\n\
+                 Unit:1\nMagnification:1000\nContent:\n{1\n\
+                 (2,8:4736287,6000000:20000000,720000,150000\n\
+                 }1\n";
+        let (pg, x, y, w, h) = synctex_find_pdf(t, "C:\\proj", "chapters/intro.tex", 8).unwrap();
+        assert_eq!(pg, 1);
+        assert!((x - 72.0).abs() < 0.2);
+        assert!(y > 70.0 && y < 95.0);
+        assert!(w > 300.0);
+        assert!((h - 13.2).abs() < 0.5);
+    }
+
+    #[test]
     fn model_pick_and_haiku_body() {
         assert_eq!(model_of(&json!({"model": "claude-sonnet-5-5"}), "NO_SUCH_VAR_X", "d").unwrap(), "claude-sonnet-5-5");
         assert_eq!(model_of(&json!({}), "NO_SUCH_VAR_X", "d").unwrap(), "d");
@@ -1693,5 +2263,103 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].0, "chapters/01_intro.tex");
         assert_eq!(edits[0].1, "\\section{Intro}\nFixed.\n");
+    }
+
+    #[test]
+    fn parse_ai_actions_replace_and_edit() {
+        let reply = "Diagnosed typo.\n\
+<replace file=\"chapters\\01_intro.tex\">\n\
+<find>\n\
+\\section{Intro}\n\
+Helo world.\n\
+</find>\n\
+<with>\n\
+\\section{Intro}\n\
+Hello world.\n\
+</with>\n\
+<find>\n\
+bad cite\n\
+</find>\n\
+<with>\n\
+good cite\n\
+</with>\n\
+</replace>\n\
+<edit file=\"new_sec.tex\">\n\
+\\section{New}\n\
+</edit>\n";
+        let actions = parse_ai_actions(reply);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].file, "chapters/01_intro.tex");
+        assert_eq!(
+            actions[0].kind,
+            AiEditKind::Replace {
+                hunks: vec![
+                    ("\\section{Intro}\nHelo world.".into(), "\\section{Intro}\nHello world.".into()),
+                    ("bad cite".into(), "good cite".into()),
+                ]
+            }
+        );
+        assert_eq!(actions[1].file, "new_sec.tex");
+        assert_eq!(actions[1].kind, AiEditKind::FullFile("\\section{New}\n".into()));
+    }
+
+    #[test]
+    fn apply_ai_action_exact_and_whitespace_fallback() {
+        let act = AiFileAction {
+            file: "main.tex".into(),
+            kind: AiEditKind::Replace {
+                hunks: vec![("  \\alpha + \\beta".into(), "  \\alpha + \\gamma".into())],
+            },
+        };
+        let exact = apply_ai_action_to_text(Some("a\n  \\alpha + \\beta\nb\n"), &act).unwrap();
+        assert_eq!(exact, "a\n  \\alpha + \\gamma\nb\n");
+
+        // CRLF + leading/trailing whitespace fallback (unique line match)
+        let ws = apply_ai_action_to_text(Some("a\r\n\\alpha + \\beta   \r\nb\r\n"), &act).unwrap();
+        assert_eq!(ws, "a\n  \\alpha + \\gamma\nb\n");
+
+        // Non-matching find returns clear error
+        assert!(apply_ai_action_to_text(Some("nothing matches"), &act).is_err());
+    }
+
+    #[test]
+    fn strip_edit_blocks_and_in_progress() {
+        let partial = "Fixing intro now.\n\n<replace file=\"chapters/intro.tex\">\n<find>\nold";
+        assert_eq!(in_progress_edit_files(partial), vec!["chapters/intro.tex"]);
+        assert_eq!(strip_edit_blocks_for_display(partial), "Fixing intro now.");
+
+        let complete = "Plan.\n\n<edit file=\"a.tex\">\n\\hi\n</edit>\n\nDone!";
+        assert!(in_progress_edit_files(complete).is_empty());
+        assert_eq!(strip_edit_blocks_for_display(complete), "Plan.\n\nDone!");
+    }
+
+    #[test]
+    fn compute_line_diff_handles_duplicate_lines() {
+        let old = "\\begin{itemize}\n\\item A\n\\end{itemize}\n\\begin{itemize}\n\\item B\n\\end{itemize}\n";
+        let new = "\\begin{itemize}\n\\item A updated\n\\end{itemize}\n\\begin{itemize}\n\\item B\n\\end{itemize}\n";
+        let (added, removed, lines) = compute_line_diff(old, new);
+        assert_eq!(added, 1);
+        assert_eq!(removed, 1);
+        assert!(lines.iter().any(|l| l.kind == DiffLineKind::Removed && l.old_line == Some(2) && l.text == "\\item A"));
+        assert!(lines.iter().any(|l| l.kind == DiffLineKind::Added && l.new_line == Some(2) && l.text == "\\item A updated"));
+    }
+
+    #[test]
+    fn delete_history_files_removes_only_selected() {
+        let root = env::temp_dir().join(format!("latex-ai-editor-delhist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let hist = root.join(".history");
+        fs::create_dir_all(&hist).unwrap();
+        fs::write(hist.join("100-main.pdf"), vec![1u8; 64]).unwrap();
+        fs::write(hist.join("200-main.pdf"), vec![2u8; 128]).unwrap();
+        fs::write(hist.join("edits.json"), b"{}").unwrap();
+
+        let (del, freed) = delete_history_files(&root, &["100-main.pdf".into()]).unwrap();
+        assert_eq!((del, freed), (1, 64));
+        assert!(delete_history_files(&root, &["../evil.pdf".into()]).is_err());
+        let rem = history_with_sizes(&root);
+        assert_eq!(rem, vec![("200-main.pdf".into(), 200, 128)]);
+        assert!(hist.join("edits.json").is_file());
+        fs::remove_dir_all(&root).unwrap();
     }
 }
