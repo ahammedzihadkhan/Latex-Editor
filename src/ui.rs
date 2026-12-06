@@ -3135,14 +3135,6 @@ impl TexCraftApp {
                             self.view_mode = m;
                         }
                     }
-                    ui.add_space(6.0);
-                    if pop_bar_button(ui, pal, "History", 12.0, self.show_edit_history, pal.text).on_hover_text("Edit History").clicked() {
-                        self.show_edit_history = !self.show_edit_history;
-                        self.edit_history_idx = 0;
-                    }
-                    if pop_bar_button(ui, pal, "Files", 12.0, self.show_files_drawer, pal.text).clicked() {
-                        self.show_files_drawer = !self.show_files_drawer;
-                    }
                 }
 
                 // Leftover space: drag to move, double-click to maximize, centred window title.
@@ -3693,19 +3685,39 @@ impl TexCraftApp {
 
     fn ui_workspace(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
         let win_w = ctx.content_rect().width().max(640.0);
-        let max_files_w = (win_w * 0.30).clamp(150.0, 340.0);
+        let max_files_w = (win_w * 0.30).clamp(190.0, 340.0);
         let max_ai_w = (win_w * 0.42).clamp(240.0, 480.0);
-        self.files_panel_w = self.files_panel_w.clamp(150.0, max_files_w);
+        self.files_panel_w = self.files_panel_w.clamp(190.0, max_files_w);
         self.ai_panel_w = self.ai_panel_w.clamp(220.0, max_ai_w);
 
-        // Left Sidebar: File Tree & PDF History (Apple-style smooth ease-out drawer)
+        // Left Sidebar: File Tree & PDF History (or slim left rail when collapsed)
         let files_t = apple_anim(ctx, "anim_files_drawer", self.show_files_drawer, 0.22);
-        if files_t > 0.01 {
-            let cur_w = (self.files_panel_w * files_t).max(1.0);
+        if files_t <= 0.05 {
+            let resp = egui::Panel::left("files_collapsed_rail")
+                .frame(pal.glass_panel_frame(Margin { left: 4, right: 4, top: 10, bottom: 6 }))
+                .resizable(false)
+                .exact_size(32.0)
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if sidebar_toggle_button(ui, pal, false)
+                            .on_hover_text("Open Files panel")
+                            .clicked()
+                        {
+                            self.show_files_drawer = true;
+                        }
+                    });
+                });
+            ui.painter().vline(
+                resp.response.rect.right(),
+                resp.response.rect.y_range(),
+                Stroke::new(1.5, pal.muted.gamma_multiply(0.55)),
+            );
+        } else {
+            let cur_w = (self.files_panel_w * files_t).max(32.0);
             let mut panel = egui::Panel::left("files_panel")
                 .frame(pal.glass_panel_frame(Margin { left: 10, right: 8, top: 10, bottom: 6 }));
             panel = if files_t >= 0.99 {
-                panel.resizable(true).default_size(self.files_panel_w).size_range(150.0..=max_files_w)
+                panel.resizable(true).default_size(self.files_panel_w).size_range(190.0..=max_files_w)
             } else {
                 panel.resizable(false).exact_size(cur_w)
             };
@@ -3722,7 +3734,7 @@ impl TexCraftApp {
                 Stroke::new(1.5, pal.muted.gamma_multiply(0.55)),
             );
             if files_t >= 0.99 {
-                self.files_panel_w = resp.response.rect.width().clamp(150.0, max_files_w);
+                self.files_panel_w = resp.response.rect.width().clamp(190.0, max_files_w);
             }
         }
 
@@ -3834,6 +3846,13 @@ impl TexCraftApp {
 
     fn ui_file_tree(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ThemePalette) {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if sidebar_toggle_button(ui, pal, true)
+                .on_hover_text("Collapse Files panel")
+                .clicked()
+            {
+                self.show_files_drawer = false;
+            }
             ui.label(RichText::new("FILES").strong().size(12.0).color(pal.muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("Upload").on_hover_text("Upload image or .tex/.bib file").clicked() {
@@ -7570,6 +7589,34 @@ fn isolated_panel_body(ui: &mut Ui, id_salt: &str, add_contents: impl FnOnce(&mu
     );
     child.shrink_clip_rect(rect);
     add_contents(&mut child);
+}
+
+/// Crisp vector left-sidebar expand/collapse toggle button (bar + `<` / `>` chevron).
+fn sidebar_toggle_button(ui: &mut Ui, pal: ThemePalette, expanded: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if resp.hovered() { pal.surface_hover } else { pal.surface };
+        let border = if resp.hovered() { pal.accent } else { pal.line };
+        let icon_col = if resp.hovered() { pal.text } else { pal.muted };
+        p.rect(rect, CornerRadius::same(5), bg, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+
+        let c = rect.center();
+        let stroke = Stroke::new(1.5, icon_col);
+        // Left vertical sidebar edge indicator
+        p.line_segment(
+            [egui::pos2(c.x - 5.0, c.y - 4.5), egui::pos2(c.x - 5.0, c.y + 4.5)],
+            stroke,
+        );
+        // Directional chevron: `<` when expanded (collapse), `>` when collapsed (expand)
+        let (tip_x, tail_x) = if expanded { (c.x - 0.5, c.x + 3.5) } else { (c.x + 4.0, c.x) };
+        p.line_segment([egui::pos2(tail_x, c.y - 3.5), egui::pos2(tip_x, c.y)], stroke);
+        p.line_segment([egui::pos2(tip_x, c.y), egui::pos2(tail_x, c.y + 3.5)], stroke);
+    }
+    resp
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
