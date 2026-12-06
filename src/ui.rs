@@ -3629,8 +3629,9 @@ impl TexCraftApp {
                 panel.resizable(false).exact_size(cur_w)
             };
             let resp = panel.show(ui, |ui| {
+                ui.set_clip_rect(ui.max_rect());
                 ui.set_max_width(ui.available_width());
-                if files_t > 0.25 {
+                if files_t > 0.5 && ui.available_width() >= 100.0 {
                     self.ui_file_tree(ui, ctx, pal);
                 }
             });
@@ -3651,8 +3652,9 @@ impl TexCraftApp {
                 panel.resizable(false).exact_size(cur_w)
             };
             let resp = panel.show(ui, |ui| {
+                ui.set_clip_rect(ui.max_rect());
                 ui.set_max_width(ui.available_width());
-                if ai_t > 0.25 {
+                if ai_t > 0.5 && ui.available_width() >= 140.0 {
                     self.ui_ai_panel(ui, ctx, pal);
                 }
             });
@@ -5191,7 +5193,7 @@ impl TexCraftApp {
             SendFollowup(String),
         }
 
-        let panel_w = ui.available_width().max(180.0);
+        let panel_w = ui.available_width().max(1.0);
         ui.set_max_width(panel_w);
 
         let err_count = self.compile_errors.len();
@@ -5242,7 +5244,7 @@ impl TexCraftApp {
                     .unwrap_or_else(|| "Session".into());
                 let show_del = !(self.chat_streaming && self.streaming_session_id == Some(active_sid));
                 let del_reserve = if show_del { 52.0 } else { 12.0 };
-                let combo_w = (panel_w - del_reserve).max(80.0);
+                let combo_w = (panel_w - del_reserve).max(40.0).min(panel_w);
                 egui::ComboBox::from_id_salt(("ai_session_picker", tab))
                     .selected_text(cur_title)
                     .width(combo_w)
@@ -5277,7 +5279,7 @@ impl TexCraftApp {
                 let cur_label = self.models[self.selected_model_idx].0.clone();
                 egui::ComboBox::from_id_salt("ai_model_picker")
                     .selected_text(cur_label)
-                    .width((panel_w - 12.0).max(80.0))
+                    .width((panel_w - 12.0).max(40.0).min(panel_w))
                     .truncate()
                     .show_ui(ui, |ui| {
                         for (idx, (lbl, _, _)) in self.models.iter().enumerate() {
