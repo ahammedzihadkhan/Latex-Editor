@@ -180,13 +180,11 @@ enum BgResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GalleyCacheKey {
+struct LayoutJobCacheKey {
     hash: u64,
     len: usize,
     wrap_bits: u32,
     theme: ThemeKind,
-    text_scale_bits: u32,
-    ppp_bits: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -278,7 +276,7 @@ pub struct TexCraftApp {
     gutter_cache_hash: u64,
     gutter_cache_err_sig: u64,
     gutter_cache_text: String,
-    galley_cache: Option<(GalleyCacheKey, Arc<egui::Galley>)>,
+    layout_job_cache: Option<(LayoutJobCacheKey, egui::text::LayoutJob)>,
 
     // File actions
     show_new_file_dlg: bool,
@@ -486,7 +484,7 @@ impl TexCraftApp {
             gutter_cache_hash: 0,
             gutter_cache_err_sig: 0,
             gutter_cache_text: String::new(),
-            galley_cache: None,
+            layout_job_cache: None,
 
             show_new_file_dlg: false,
             new_file_name: String::new(),
@@ -664,7 +662,7 @@ impl TexCraftApp {
                 self.has_compiled = false;
                 self.last_compiled_hash = None;
                 self.pending_compile_hash = None;
-                self.galley_cache = None;
+                self.layout_job_cache = None;
                 self.gutter_cache_lines = 0;
                 self.autofix_attempts = 0;
                 self.autofix_pending = false;
@@ -2922,7 +2920,7 @@ impl TexCraftApp {
                         for t in ThemeKind::ALL {
                             if ui.selectable_label(self.theme == t, t.label()).clicked() {
                                 self.theme = t;
-                                self.galley_cache = None;
+                                self.layout_job_cache = None;
                                 t.apply(ctx);
                                 ctx.request_repaint();
                                 let _ = save_profile(&json!({
@@ -2939,7 +2937,7 @@ impl TexCraftApp {
                             for (lbl, v) in TEXT_SIZES {
                                 if ui.selectable_label((self.text_scale - v).abs() < 0.01, lbl).clicked() {
                                     self.text_scale = v;
-                                    self.galley_cache = None;
+                                    self.layout_job_cache = None;
                                     install_fonts(ctx, v);
                                     ctx.request_repaint();
                                     ui.data_mut(|d| d.insert_persisted(egui::Id::unique(TEXT_SCALE_ID), v));
@@ -3801,7 +3799,7 @@ impl TexCraftApp {
         self.save_current_file();
         self.open_project = None;
         self.open_project_root = None;
-        self.galley_cache = None;
+        self.layout_job_cache = None;
         self.projects = list_projects();
     }
 
@@ -4707,28 +4705,27 @@ impl TexCraftApp {
 
                     let theme = self.theme;
                     let active_pal = theme.palette();
-                    let text_scale_bits = self.text_scale.to_bits();
-                    let galley_cache = &mut self.galley_cache;
+                    let layout_job_cache = &mut self.layout_job_cache;
                     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
                         let s = buf.as_str();
-                        let key = GalleyCacheKey {
+                        let key = LayoutJobCacheKey {
                             hash: fnv1a_bytes(s.as_bytes()),
                             len: s.len(),
                             wrap_bits: wrap_width.to_bits(),
                             theme,
-                            text_scale_bits,
-                            ppp_bits: ui.ctx().pixels_per_point().to_bits(),
                         };
-                        if let Some((cached_key, cg)) = galley_cache.as_ref() {
-                            if *cached_key == key {
-                                return Arc::clone(cg);
+                        let job = match layout_job_cache.as_ref() {
+                            Some((cached_key, cached_job)) if *cached_key == key => cached_job.clone(),
+                            _ => {
+                                let mut j = highlight_latex(s, active_pal, 13.5);
+                                j.wrap.max_width = wrap_width;
+                                *layout_job_cache = Some((key, j.clone()));
+                                j
                             }
-                        }
-                        let mut job = highlight_latex(s, active_pal, 13.5);
-                        job.wrap.max_width = wrap_width;
-                        let galley = ui.fonts_mut(|f| f.layout_job(job));
-                        *galley_cache = Some((key, Arc::clone(&galley)));
-                        galley
+                        };
+                        // Always resolve through egui's internal GalleyCache so glyph atlas
+                        // resizes/repacks or font changes never leave stale UV coordinates.
+                        ui.fonts_mut(|f| f.layout_job(job))
                     };
 
                     let may_edit = ui.input(|i| {
@@ -8273,18 +8270,54 @@ mod theme_tests {
     }
 
     #[test]
-    fn galley_cache_key_distinguishes_theme_scale_and_dpi() {
-        let base = GalleyCacheKey {
+    fn layout_job_cache_key_distinguishes_theme_wrap_and_content() {
+        let base = LayoutJobCacheKey {
             hash: 123,
             len: 42,
             wrap_bits: 500.0_f32.to_bits(),
             theme: ThemeKind::Dark,
-            text_scale_bits: 1.0_f32.to_bits(),
-            ppp_bits: 1.0_f32.to_bits(),
         };
-        assert_ne!(base, GalleyCacheKey { theme: ThemeKind::Light, ..base });
-        assert_ne!(base, GalleyCacheKey { text_scale_bits: 1.15_f32.to_bits(), ..base });
-        assert_ne!(base, GalleyCacheKey { ppp_bits: 1.5_f32.to_bits(), ..base });
+        assert_ne!(base, LayoutJobCacheKey { theme: ThemeKind::Light, ..base });
+        assert_ne!(base, LayoutJobCacheKey { wrap_bits: 600.0_f32.to_bits(), ..base });
+        assert_ne!(base, LayoutJobCacheKey { hash: 456, ..base });
+        assert_ne!(base, LayoutJobCacheKey { len: 43, ..base });
+    }
+
+    #[test]
+    fn layout_job_stays_valid_after_font_reload() {
+        let ctx = egui::Context::default();
+        let pal = ThemeKind::Sepia.palette();
+        let mut job = highlight_latex("\\section{Hello}\nWorld $x^2$", pal, 13.5);
+        job.wrap.max_width = 400.0;
+
+        let mut uv_nonempty = Vec::new();
+        for pass in 0..3 {
+            if pass == 1 {
+                ctx.set_fonts(egui::FontDefinitions::default());
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
+                let glyph_count: usize = galley.rows.iter().map(|r| r.row.glyphs.len()).sum();
+                let valid_uvs = galley
+                    .rows
+                    .iter()
+                    .flat_map(|r| r.row.glyphs.iter())
+                    .filter(|g| !g.uv_rect.is_nothing())
+                    .count();
+                uv_nonempty.push((glyph_count, valid_uvs));
+                egui::CentralPanel::default().show(ui, |_| {});
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(uv_nonempty.len(), 3);
+        for (pass, (total, valid)) in uv_nonempty.iter().enumerate() {
+            assert!(*total > 0, "pass {pass} produced no glyphs");
+            assert!(*valid > 0, "pass {pass} had no valid glyph UVs");
+        }
     }
 }
 
