@@ -284,9 +284,11 @@ impl ThemeKind {
         v.widgets.open.corner_radius = r;
         v.widgets.open.expansion = 0.0;
 
-        ctx.set_visuals(v);
+        let egui_theme = if p.is_dark { egui::Theme::Dark } else { egui::Theme::Light };
+        ctx.set_theme(egui_theme);
+        ctx.set_visuals_of(egui_theme, v);
 
-        let mut style = (*ctx.global_style()).clone();
+        let mut style = (*ctx.style_of(egui_theme)).clone();
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 4.0);
         style.spacing.menu_margin = Margin::same(6);
@@ -301,7 +303,7 @@ impl ThemeKind {
         style.spacing.scroll.dormant_background_opacity = 0.16;
         style.spacing.scroll.active_handle_opacity = 0.9;
         style.animation_time = 0.18;
-        ctx.set_global_style(style);
+        ctx.set_style_of(egui_theme, style);
     }
 }
 

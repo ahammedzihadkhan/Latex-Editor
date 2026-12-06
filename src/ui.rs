@@ -1,14 +1,15 @@
 use crate::backend::{
     apply_ai_action_to_text, ask_ai, builtin_google_client, chat_stream, compile_tex, compute_line_diff,
-    delete_history_files, delete_template, fnv1a_bytes, get_claude_key, get_gemini_auth, get_gemini_key,
-    google_oauth_info, history_with_sizes, import_template_from_url, import_zip, in_progress_edit_files,
-    inject_project_context, list_projects, list_templates, load_chat_sessions, load_edit_history, log_event,
-    make_diagram, model_list, new_project, ollama_models, parse_ai_actions, parse_google_client_json, profile,
-    project_dir, project_latex_fingerprint, read_log, record_edit_history, rename_history_file, safe_path, save_asset,
-    save_chat_sessions, save_claude_key, save_gemini_key,
-    save_profile, sign_out_claude, sign_out_google, start_google_oauth_login, strip_edit_blocks_for_display,
-    strip_fences, synctex, synctex_forward, walk, AiEditKind, DiffLine, DiffLineKind, EditHistoryEntry, CLAUDE_MODELS,
-    EDIT_HISTORY_KEEP, GEMINI_MODELS, LOGO, WRITE_SYSTEM,
+    delete_history_files, delete_template, discover_openai_models, fnv1a_bytes, get_claude_key, get_gemini_auth,
+    get_gemini_key, get_ollama_url, google_oauth_info, history_with_sizes, import_template_from_url, import_zip,
+    in_progress_edit_files, inject_project_context, list_custom_ai_providers, list_projects, list_templates,
+    load_chat_sessions, load_edit_history, log_event, make_diagram, model_list, new_project, ollama_models,
+    parse_ai_actions, parse_google_client_json, profile, project_dir, project_latex_fingerprint, read_log,
+    record_edit_history, rename_history_file, safe_path, save_asset, save_chat_sessions, save_claude_key,
+    save_custom_ai_providers, save_gemini_key, save_ollama_url, save_profile, sign_out_claude, sign_out_google,
+    start_google_oauth_login, strip_edit_blocks_for_display, strip_fences, synctex, synctex_forward, walk, AiEditKind,
+    CustomAiProvider, DiffLine, DiffLineKind, EditHistoryEntry, CLAUDE_MODELS, EDIT_HISTORY_KEEP, GEMINI_MODELS, LOGO,
+    WRITE_SYSTEM,
 };
 use std::fmt::Write as _;
 use crate::editor::{
@@ -178,6 +179,25 @@ enum BgResult {
     TemplateImported(Result<String, String>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GalleyCacheKey {
+    hash: u64,
+    len: usize,
+    wrap_bits: u32,
+    theme: ThemeKind,
+    text_scale_bits: u32,
+    ppp_bits: u32,
+}
+
+#[derive(Clone, Debug)]
+struct AiModelOption {
+    display: String,
+    provider: String,
+    model_id: String,
+    base_url: String,
+    api_key: String,
+}
+
 pub struct TexCraftApp {
     theme: ThemeKind,
     text_scale: f32,
@@ -258,7 +278,7 @@ pub struct TexCraftApp {
     gutter_cache_hash: u64,
     gutter_cache_err_sig: u64,
     gutter_cache_text: String,
-    galley_cache: Option<(u64, usize, u32, ThemeKind, Arc<egui::Galley>)>,
+    galley_cache: Option<(GalleyCacheKey, Arc<egui::Galley>)>,
 
     // File actions
     show_new_file_dlg: bool,
@@ -286,6 +306,7 @@ pub struct TexCraftApp {
     pdf_rendering: bool,
     pdf_err: String,
     pdf_history: Vec<(String, u64, u64)>, // (filename, unix_secs, size_bytes)
+    pdf_history_h: f32,
     selected_pdf_history: BTreeSet<String>,
     preview_image: Option<(String, TextureHandle)>,
 
@@ -295,8 +316,16 @@ pub struct TexCraftApp {
     files_panel_w: f32,
     ai_panel_w: f32,
     ai_tab: AiTab,
-    models: Vec<(String, String, String)>, // (display, provider, model_id)
+    models: Vec<AiModelOption>,
     selected_model_idx: usize,
+    custom_ai_providers: Vec<CustomAiProvider>,
+    ollama_url_input: String,
+    new_ai_name: String,
+    new_ai_base_url: String,
+    new_ai_api_key: String,
+    new_ai_model: String,
+    detected_ai_models: Vec<String>,
+    ai_detect_msg: String,
     full_project_access: bool,
     ai_auto_apply: bool,
     ai_auto_debug: bool,
@@ -483,6 +512,7 @@ impl TexCraftApp {
             pdf_rendering: false,
             pdf_err: String::new(),
             pdf_history: vec![],
+            pdf_history_h: 185.0,
             selected_pdf_history: BTreeSet::new(),
             preview_image: None,
 
@@ -493,6 +523,14 @@ impl TexCraftApp {
             ai_tab: AiTab::Chat,
             models: vec![],
             selected_model_idx: 0,
+            custom_ai_providers: list_custom_ai_providers(),
+            ollama_url_input: get_ollama_url(),
+            new_ai_name: String::new(),
+            new_ai_base_url: String::new(),
+            new_ai_api_key: String::new(),
+            new_ai_model: String::new(),
+            detected_ai_models: vec![],
+            ai_detect_msg: String::new(),
             full_project_access: true,
             ai_auto_apply: cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(AUTO_APPLY_ID))).unwrap_or(true),
             ai_auto_debug: cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(AUTO_DEBUG_ID))).unwrap_or(true),
@@ -556,7 +594,7 @@ impl TexCraftApp {
         app.refresh_models();
         // First run (or signed out): show the sign-in page until the user connects an account or skips it.
         let skipped = cc.egui_ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(LOGIN_SKIPPED))).unwrap_or(false);
-        app.show_login = !skipped && !app.gemini_key_set && !app.claude_key_set;
+        app.show_login = !skipped && app.models.is_empty();
         if let Some(p) = initial_project {
             app.open_project_by_name(&cc.egui_ctx, &p);
         }
@@ -569,19 +607,47 @@ impl TexCraftApp {
     }
 
     fn refresh_models(&mut self) {
+        self.custom_ai_providers = list_custom_ai_providers();
         let mut list = vec![];
         if self.gemini_key_set {
             for m in model_list("GEMINI_MODEL", GEMINI_MODELS) {
-                list.push((format!("Gemini · {m}"), "gemini".to_string(), m));
+                list.push(AiModelOption {
+                    display: format!("Gemini · {m}"),
+                    provider: "gemini".into(),
+                    model_id: m,
+                    base_url: String::new(),
+                    api_key: String::new(),
+                });
             }
         }
         if self.claude_key_set {
             for m in model_list("CLAUDE_MODEL", CLAUDE_MODELS) {
-                list.push((format!("Claude · {m}"), "claude".to_string(), m));
+                list.push(AiModelOption {
+                    display: format!("Claude · {m}"),
+                    provider: "claude".into(),
+                    model_id: m,
+                    base_url: String::new(),
+                    api_key: String::new(),
+                });
             }
         }
+        for c in &self.custom_ai_providers {
+            list.push(AiModelOption {
+                display: format!("{} · {}", c.name, c.model),
+                provider: "openai_compat".into(),
+                model_id: c.model.clone(),
+                base_url: c.base_url.clone(),
+                api_key: c.api_key.clone(),
+            });
+        }
         for m in ollama_models() {
-            list.push((format!("Local · {m}"), "ollama".to_string(), m));
+            list.push(AiModelOption {
+                display: format!("Local · {m}"),
+                provider: "ollama".into(),
+                model_id: m,
+                base_url: String::new(),
+                api_key: String::new(),
+            });
         }
         if self.selected_model_idx >= list.len() {
             self.selected_model_idx = 0;
@@ -1291,7 +1357,7 @@ impl TexCraftApp {
         });
         let assistant_msg_idx = self.chat_sessions[s_idx].messages.len() - 1;
 
-        let (_, provider, model) = self.models[self.selected_model_idx].clone();
+        let picked_model = self.models[self.selected_model_idx].clone();
         let msg_slice = &self.chat_sessions[s_idx].messages[..assistant_msg_idx];
         let recent_cutoff = msg_slice
             .iter()
@@ -1389,8 +1455,10 @@ impl TexCraftApp {
         }
 
         let mut body = json!({
-            "provider": provider,
-            "model": model,
+            "provider": picked_model.provider,
+            "model": picked_model.model_id,
+            "base_url": picked_model.base_url,
+            "api_key": picked_model.api_key,
             "mode": if mode == AiTab::Edit { "agent" } else { "chat" },
             "question": q,
             "messages": msgs_json,
@@ -1777,7 +1845,7 @@ impl TexCraftApp {
             return;
         }
         self.save_current_file();
-        let (_, provider, model) = self.models[self.selected_model_idx].clone();
+        let picked_model = self.models[self.selected_model_idx].clone();
         let errors_json: Vec<Value> = self
             .compile_errors
             .iter()
@@ -1792,8 +1860,10 @@ impl TexCraftApp {
             .unwrap_or(0);
         let log_tail = &self.compile_log[start..];
         let body = json!({
-            "provider": provider,
-            "model": model,
+            "provider": picked_model.provider,
+            "model": picked_model.model_id,
+            "base_url": picked_model.base_url,
+            "api_key": picked_model.api_key,
             "text": self.code_text,
             "instruction": instruction,
             "errors": errors_json,
@@ -1861,7 +1931,7 @@ impl TexCraftApp {
             self.show_profile_dlg = true;
             return;
         }
-        let (_, provider, model) = self.models[self.selected_model_idx].clone();
+        let picked_model = self.models[self.selected_model_idx].clone();
         let char_count = self.code_text.chars().count();
         let (s, e) = self.cursor_range.unwrap_or((char_count, char_count));
         let (s, e) = (s.min(e).min(char_count), s.max(e).min(char_count));
@@ -1878,8 +1948,10 @@ impl TexCraftApp {
         };
         let body = json!({
             "mode": "write",
-            "provider": provider,
-            "model": model,
+            "provider": picked_model.provider,
+            "model": picked_model.model_id,
+            "base_url": picked_model.base_url,
+            "api_key": picked_model.api_key,
             "system": WRITE_SYSTEM,
             "text": context_msg,
             "instruction": prompt,
@@ -2524,6 +2596,9 @@ impl eframe::App for TexCraftApp {
             .exact_size(38.0)
             .show(ui, |ui| self.ui_top_bar(ui, &ctx, pal));
 
+        // Re-read palette so theme switches inside the top bar apply to the rest of this frame immediately.
+        let pal = self.theme.palette();
+
         // Bottom Status Bar (Compact Glass Footer)
         egui::Panel::bottom("status_bar")
             .frame(pal.glass_panel_frame(Margin::symmetric(10, 1)))
@@ -2847,7 +2922,9 @@ impl TexCraftApp {
                         for t in ThemeKind::ALL {
                             if ui.selectable_label(self.theme == t, t.label()).clicked() {
                                 self.theme = t;
+                                self.galley_cache = None;
                                 t.apply(ctx);
+                                ctx.request_repaint();
                                 let _ = save_profile(&json!({
                                     "name": self.prof_name,
                                     "affiliation": self.prof_affil,
@@ -2862,7 +2939,9 @@ impl TexCraftApp {
                             for (lbl, v) in TEXT_SIZES {
                                 if ui.selectable_label((self.text_scale - v).abs() < 0.01, lbl).clicked() {
                                     self.text_scale = v;
+                                    self.galley_cache = None;
                                     install_fonts(ctx, v);
+                                    ctx.request_repaint();
                                     ui.data_mut(|d| d.insert_persisted(egui::Id::unique(TEXT_SCALE_ID), v));
                                     ui.close();
                                 }
@@ -3308,7 +3387,7 @@ impl TexCraftApp {
             });
             ui.add_space(18.0);
 
-            if !self.gemini_key_set && !self.claude_key_set {
+            if self.models.is_empty() {
                 Frame::new()
                     .fill(pal.glass_card_color())
                     .stroke(Stroke::new(1.0, pal.amber.gamma_multiply(0.6)))
@@ -3317,8 +3396,12 @@ impl TexCraftApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("AI is off").color(pal.amber));
-                            ui.label(RichText::new("Sign in with Google or Claude to turn on AI writing, debugging and Drive sync.").size(12.5).color(pal.muted));
+                            ui.label(RichText::new("Connect Gemini, Claude, any OpenAI-compatible provider, or local Ollama/LM Studio.").size(12.5).color(pal.muted));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Add AI...").clicked() {
+                                    self.profile_err.clear();
+                                    self.show_profile_dlg = true;
+                                }
                                 if ui.button("Sign in").clicked() {
                                     self.profile_err.clear();
                                     self.show_login = true;
@@ -3622,7 +3705,7 @@ impl TexCraftApp {
         if files_t > 0.01 {
             let cur_w = (self.files_panel_w * files_t).max(1.0);
             let mut panel = egui::Panel::left("files_panel")
-                .frame(pal.glass_panel_frame(Margin { left: 10, right: 2, top: 10, bottom: 4 }));
+                .frame(pal.glass_panel_frame(Margin { left: 10, right: 8, top: 10, bottom: 6 }));
             panel = if files_t >= 0.99 {
                 panel.resizable(true).default_size(self.files_panel_w).size_range(150.0..=max_files_w)
             } else {
@@ -3635,6 +3718,11 @@ impl TexCraftApp {
                     self.ui_file_tree(ui, ctx, pal);
                 }
             });
+            ui.painter().vline(
+                resp.response.rect.right(),
+                resp.response.rect.y_range(),
+                Stroke::new(1.5, pal.muted.gamma_multiply(0.55)),
+            );
             if files_t >= 0.99 {
                 self.files_panel_w = resp.response.rect.width().clamp(150.0, max_files_w);
             }
@@ -3773,62 +3861,102 @@ impl TexCraftApp {
         }
 
         let mut row_req: Option<FileRowReq> = None;
+        let has_hist = !self.pdf_history.is_empty();
+        let total_h = ui.available_height().max(160.0);
+        let hist_h = if has_hist {
+            self.pdf_history_h.clamp(110.0, (total_h * 0.55).max(110.0))
+        } else {
+            0.0
+        };
+        let tree_h = if has_hist {
+            (total_h - hist_h - 8.0).max(80.0)
+        } else {
+            total_h
+        };
 
-        ScrollArea::vertical().id_salt("file_tree_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            for f in &root_files {
-                self.render_file_row(ui, pal, f, f, &mut row_req);
-            }
-
-            for (dir, items) in &folders {
-                let collapsed = self.collapsed_dirs.contains(dir);
-                let resp = ui.horizontal(|ui| {
-                    let (rect, chev_resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                    paint_chevron(ui, rect, !collapsed, pal.muted);
-                    paint_folder_icon(ui, pal, !collapsed);
-                    let lbl_resp = ui.selectable_label(false, RichText::new(dir).strong().size(13.0).color(pal.text));
-                    chev_resp.clicked() || lbl_resp.clicked()
-                });
-                let folder_rect = resp.response.rect;
-                if resp.inner {
-                    if collapsed {
-                        self.collapsed_dirs.remove(dir);
-                    } else {
-                        self.collapsed_dirs.insert(dir.clone());
-                    }
+        let render_tree = |ui: &mut Ui, row_req: &mut Option<FileRowReq>, collapsed_dirs: &mut BTreeSet<String>, this: &TexCraftApp| {
+            ScrollArea::vertical().id_salt("file_tree_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                for f in &root_files {
+                    this.render_file_row(ui, pal, f, f, row_req);
                 }
-                if !collapsed {
-                    let mut child_rows: Vec<(f32, f32, bool)> = Vec::new();
-                    ui.indent(dir, |ui| {
-                        for f in items {
-                            let short = f.strip_prefix(&format!("{dir}/")).unwrap_or(f);
-                            let row_rect = self.render_file_row(ui, pal, f, short, &mut row_req);
-                            child_rows.push((row_rect.center().y, row_rect.left(), self.current_file == *f));
-                        }
+
+                for (dir, items) in &folders {
+                    let collapsed = collapsed_dirs.contains(dir);
+                    let resp = ui.horizontal(|ui| {
+                        let (rect, chev_resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                        paint_chevron(ui, rect, !collapsed, pal.muted);
+                        paint_folder_icon(ui, pal, !collapsed);
+                        let lbl_resp = ui.selectable_label(false, RichText::new(dir).strong().size(13.0).color(pal.text));
+                        chev_resp.clicked() || lbl_resp.clicked()
                     });
-                    if !child_rows.is_empty() {
-                        let guide_x = folder_rect.left() + 8.0;
-                        let top_y = folder_rect.bottom();
-                        let last_y = child_rows.last().map(|r| r.0).unwrap_or(top_y);
-                        let p = ui.painter();
-                        let tree_stroke = Stroke::new(1.25, pal.muted.gamma_multiply(0.45));
-                        p.line_segment([egui::pos2(guide_x, top_y), egui::pos2(guide_x, last_y)], tree_stroke);
-                        for &(cy, child_left, _) in &child_rows {
-                            let branch_end = (child_left - 3.0).max(guide_x + 4.0);
-                            p.line_segment([egui::pos2(guide_x, cy), egui::pos2(branch_end, cy)], tree_stroke);
+                    let folder_rect = resp.response.rect;
+                    if resp.inner {
+                        if collapsed {
+                            collapsed_dirs.remove(dir);
+                        } else {
+                            collapsed_dirs.insert(dir.clone());
                         }
-                        if let Some(&(active_y, child_left, _)) = child_rows.iter().find(|r| r.2) {
-                            let branch_end = (child_left - 3.0).max(guide_x + 4.0);
-                            let active_stroke = Stroke::new(1.6, pal.accent.gamma_multiply(0.8));
-                            p.line_segment([egui::pos2(guide_x, top_y), egui::pos2(guide_x, active_y)], active_stroke);
-                            p.line_segment([egui::pos2(guide_x, active_y), egui::pos2(branch_end, active_y)], active_stroke);
+                    }
+                    if !collapsed {
+                        let mut child_rows: Vec<(f32, f32, bool)> = Vec::new();
+                        ui.indent(dir, |ui| {
+                            for f in items {
+                                let short = f.strip_prefix(&format!("{dir}/")).unwrap_or(f);
+                                let row_rect = this.render_file_row(ui, pal, f, short, row_req);
+                                child_rows.push((row_rect.center().y, row_rect.left(), this.current_file == *f));
+                            }
+                        });
+                        if !child_rows.is_empty() {
+                            let guide_x = folder_rect.left() + 8.0;
+                            let top_y = folder_rect.bottom();
+                            let last_y = child_rows.last().map(|r| r.0).unwrap_or(top_y);
+                            let p = ui.painter();
+                            let tree_stroke = Stroke::new(1.25, pal.muted.gamma_multiply(0.45));
+                            p.line_segment([egui::pos2(guide_x, top_y), egui::pos2(guide_x, last_y)], tree_stroke);
+                            for &(cy, child_left, _) in &child_rows {
+                                let branch_end = (child_left - 3.0).max(guide_x + 4.0);
+                                p.line_segment([egui::pos2(guide_x, cy), egui::pos2(branch_end, cy)], tree_stroke);
+                            }
+                            if let Some(&(active_y, child_left, _)) = child_rows.iter().find(|r| r.2) {
+                                let branch_end = (child_left - 3.0).max(guide_x + 4.0);
+                                let active_stroke = Stroke::new(1.6, pal.accent.gamma_multiply(0.8));
+                                p.line_segment([egui::pos2(guide_x, top_y), egui::pos2(guide_x, active_y)], active_stroke);
+                                p.line_segment([egui::pos2(guide_x, active_y), egui::pos2(branch_end, active_y)], active_stroke);
+                            }
                         }
                     }
                 }
-            }
+            });
+        };
 
-            if !self.pdf_history.is_empty() {
-                ui.add_space(14.0);
-                ui.separator();
+        let mut collapsed_dirs = std::mem::take(&mut self.collapsed_dirs);
+        if has_hist {
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), tree_h), Layout::top_down(Align::Min), |ui| {
+                render_tree(ui, &mut row_req, &mut collapsed_dirs, self);
+            });
+        } else {
+            render_tree(ui, &mut row_req, &mut collapsed_dirs, self);
+        }
+        self.collapsed_dirs = collapsed_dirs;
+
+        if has_hist {
+            let (sep_rect, sep_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::click_and_drag());
+            if sep_resp.hovered() || sep_resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if sep_resp.dragged() {
+                self.pdf_history_h = (self.pdf_history_h - sep_resp.drag_delta().y).clamp(110.0, (total_h * 0.55).max(110.0));
+            }
+            let sep_col = if sep_resp.hovered() || sep_resp.dragged() {
+                pal.accent
+            } else {
+                pal.muted.gamma_multiply(0.55)
+            };
+            ui.painter().hline(sep_rect.x_range(), sep_rect.center().y, Stroke::new(if sep_resp.hovered() || sep_resp.dragged() { 2.0 } else { 1.5 }, sep_col));
+
+            let rem_h = ui.available_height().max(90.0);
+            let mut delete_batch: Vec<String> = Vec::new();
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), rem_h), Layout::top_down(Align::Min), |ui| {
                 let total_bytes: u64 = self.pdf_history.iter().map(|(_, _, sz)| *sz).sum();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("PDF HISTORY").strong().size(11.0).color(pal.muted));
@@ -3837,7 +3965,6 @@ impl TexCraftApp {
                     });
                 });
 
-                let mut delete_batch: Vec<String> = Vec::new();
                 if !self.selected_pdf_history.is_empty() {
                     let sel_bytes: u64 = self
                         .pdf_history
@@ -3873,143 +4000,145 @@ impl TexCraftApp {
                 ui.add_space(4.0);
                 let hist_items = self.pdf_history.clone();
                 let select_mode = !self.selected_pdf_history.is_empty();
-                for (idx, (name, ts, size)) in hist_items.iter().enumerate() {
-                    let serial = idx + 1;
-                    let rel = format!(".history/{name}");
-                    let is_active = self.current_pdf_rel.as_deref() == Some(&rel);
-                    let is_selected = self.selected_pdf_history.contains(name);
-                    ui.horizontal(|ui| {
-                        if select_mode {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let mut checked = is_selected;
-                            if ui.checkbox(&mut checked, "").changed() {
-                                if checked {
-                                    self.selected_pdf_history.insert(name.clone());
-                                } else {
-                                    self.selected_pdf_history.remove(name);
+                ScrollArea::vertical().id_salt("pdf_history_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    for (idx, (name, ts, size)) in hist_items.iter().enumerate() {
+                        let serial = idx + 1;
+                        let rel = format!(".history/{name}");
+                        let is_active = self.current_pdf_rel.as_deref() == Some(&rel);
+                        let is_selected = self.selected_pdf_history.contains(name);
+                        ui.horizontal(|ui| {
+                            if select_mode {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let mut checked = is_selected;
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        self.selected_pdf_history.insert(name.clone());
+                                    } else {
+                                        self.selected_pdf_history.remove(name);
+                                    }
                                 }
                             }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(format_bytes(*size)).size(10.0).color(pal.muted));
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let row_w = ui.available_width().max(40.0);
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 20.0), Sense::click());
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if ui.is_rect_visible(rect) {
-                                    if is_selected {
-                                        ui.painter().rect_filled(rect, CornerRadius::same(4), pal.accent.gamma_multiply(0.18));
-                                        ui.painter().rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, pal.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
-                                    } else if is_active || resp.hovered() {
-                                        let bg = if is_active { pal.surface_hover } else { pal.surface };
-                                        ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format_bytes(*size)).size(10.0).color(pal.muted));
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let row_w = ui.available_width().max(40.0);
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 20.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
-                                    let short = strip_history_ts(name);
-                                    let lbl = format!("#{serial} {short} ({})", format_rel_time(*ts));
-                                    let tcol = if is_selected { pal.accent } else if is_active { pal.text } else { pal.muted };
-                                    let inner = rect.shrink2(Vec2::new(5.0, 2.0));
-                                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-                                    put_left(&mut child, inner, egui::Label::new(RichText::new(lbl).size(11.5).color(tcol)).truncate().selectable(false));
-                                }
-                                let hover = if select_mode {
-                                    format!("#{serial} {name} · click to toggle selection · right-click for actions")
-                                } else {
-                                    format!("#{serial} {name} · right-click to select, rename, or delete")
-                                };
-                                let resp = resp.on_hover_text(hover);
-                                if resp.clicked() {
-                                    if select_mode {
+                                    if ui.is_rect_visible(rect) {
                                         if is_selected {
-                                            self.selected_pdf_history.remove(name);
-                                        } else {
-                                            self.selected_pdf_history.insert(name.clone());
+                                            ui.painter().rect_filled(rect, CornerRadius::same(4), pal.accent.gamma_multiply(0.18));
+                                            ui.painter().rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, pal.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+                                        } else if is_active || resp.hovered() {
+                                            let bg = if is_active { pal.surface_hover } else { pal.surface };
+                                            ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
                                         }
-                                    } else {
-                                        self.load_pdf(ctx, &rel);
-                                    }
-                                }
-                                resp.context_menu(|ui| {
-                                    if select_mode && ui.button("Open PDF").clicked() {
-                                        self.load_pdf(ctx, &rel);
-                                        ui.close();
-                                    }
-                                    let sel_lbl = if is_selected { "Deselect" } else { "Select" };
-                                    if ui.button(sel_lbl).clicked() {
-                                        if is_selected {
-                                            self.selected_pdf_history.remove(name);
-                                        } else {
-                                            self.selected_pdf_history.insert(name.clone());
-                                        }
-                                        ctx.request_repaint();
-                                        ui.close();
-                                    }
-                                    if ui.button("Select All").clicked() {
-                                        self.selected_pdf_history = hist_items.iter().map(|(n, _, _)| n.clone()).collect();
-                                        ctx.request_repaint();
-                                        ui.close();
-                                    }
-                                    if ui.button("Rename...").clicked() {
                                         let short = strip_history_ts(name);
-                                        let stem = short
-                                            .strip_suffix(".pdf")
-                                            .or_else(|| short.strip_suffix(".PDF"))
-                                            .unwrap_or(short);
-                                        self.rename_history_target = Some(name.clone());
-                                        self.rename_history_input = stem.to_string();
-                                        ui.close();
+                                        let lbl = format!("#{serial} {short} ({})", format_rel_time(*ts));
+                                        let tcol = if is_selected { pal.accent } else if is_active { pal.text } else { pal.muted };
+                                        let inner = rect.shrink2(Vec2::new(5.0, 2.0));
+                                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                                        put_left(&mut child, inner, egui::Label::new(RichText::new(lbl).size(11.5).color(tcol)).truncate().selectable(false));
                                     }
-                                    ui.separator();
-                                    if ui.button(RichText::new("Delete").color(pal.red)).clicked() {
-                                        delete_batch.push(name.clone());
-                                        ui.close();
-                                    }
-                                    if !self.selected_pdf_history.is_empty() {
-                                        let sel_bytes: u64 = hist_items
-                                            .iter()
-                                            .filter(|(n, _, _)| self.selected_pdf_history.contains(n))
-                                            .map(|(_, _, sz)| *sz)
-                                            .sum();
-                                        let batch_lbl = format!("Delete Selected ({} · {})", self.selected_pdf_history.len(), format_bytes(sel_bytes));
-                                        if ui.button(RichText::new(batch_lbl).color(pal.red)).clicked() {
-                                            delete_batch = self.selected_pdf_history.iter().cloned().collect();
-                                            ui.close();
-                                        }
-                                        if ui.button("Clear Selection").clicked() {
-                                            self.selected_pdf_history.clear();
-                                            ui.close();
+                                    let hover = if select_mode {
+                                        format!("#{serial} {name} · click to toggle selection · right-click for actions")
+                                    } else {
+                                        format!("#{serial} {name} · right-click to select, rename, or delete")
+                                    };
+                                    let resp = resp.on_hover_text(hover);
+                                    if resp.clicked() {
+                                        if select_mode {
+                                            if is_selected {
+                                                self.selected_pdf_history.remove(name);
+                                            } else {
+                                                self.selected_pdf_history.insert(name.clone());
+                                            }
+                                        } else {
+                                            self.load_pdf(ctx, &rel);
                                         }
                                     }
+                                    resp.context_menu(|ui| {
+                                        if select_mode && ui.button("Open PDF").clicked() {
+                                            self.load_pdf(ctx, &rel);
+                                            ui.close();
+                                        }
+                                        let sel_lbl = if is_selected { "Deselect" } else { "Select" };
+                                        if ui.button(sel_lbl).clicked() {
+                                            if is_selected {
+                                                self.selected_pdf_history.remove(name);
+                                            } else {
+                                                self.selected_pdf_history.insert(name.clone());
+                                            }
+                                            ctx.request_repaint();
+                                            ui.close();
+                                        }
+                                        if ui.button("Select All").clicked() {
+                                            self.selected_pdf_history = hist_items.iter().map(|(n, _, _)| n.clone()).collect();
+                                            ctx.request_repaint();
+                                            ui.close();
+                                        }
+                                        if ui.button("Rename...").clicked() {
+                                            let short = strip_history_ts(name);
+                                            let stem = short
+                                                .strip_suffix(".pdf")
+                                                .or_else(|| short.strip_suffix(".PDF"))
+                                                .unwrap_or(short);
+                                            self.rename_history_target = Some(name.clone());
+                                            self.rename_history_input = stem.to_string();
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button(RichText::new("Delete").color(pal.red)).clicked() {
+                                            delete_batch.push(name.clone());
+                                            ui.close();
+                                        }
+                                        if !self.selected_pdf_history.is_empty() {
+                                            let sel_bytes: u64 = hist_items
+                                                .iter()
+                                                .filter(|(n, _, _)| self.selected_pdf_history.contains(n))
+                                                .map(|(_, _, sz)| *sz)
+                                                .sum();
+                                            let batch_lbl = format!("Delete Selected ({} · {})", self.selected_pdf_history.len(), format_bytes(sel_bytes));
+                                            if ui.button(RichText::new(batch_lbl).color(pal.red)).clicked() {
+                                                delete_batch = self.selected_pdf_history.iter().cloned().collect();
+                                                ui.close();
+                                            }
+                                            if ui.button("Clear Selection").clicked() {
+                                                self.selected_pdf_history.clear();
+                                                ui.close();
+                                            }
+                                        }
+                                    });
                                 });
                             });
                         });
-                    });
-                }
+                    }
+                });
+            });
 
-                if !delete_batch.is_empty() {
-                    if let Some(root) = self.open_project_root.clone() {
-                        match delete_history_files(&root, &delete_batch) {
-                            Ok((cnt, freed)) => {
-                                if let Some(cur) = &self.current_pdf_rel {
-                                    if delete_batch.iter().any(|n| cur == &format!(".history/{n}")) {
-                                        self.current_pdf_rel = None;
-                                        self.pdf_pages.clear();
-                                        self.pdf_sel = None;
-                                    }
+            if !delete_batch.is_empty() {
+                if let Some(root) = self.open_project_root.clone() {
+                    match delete_history_files(&root, &delete_batch) {
+                        Ok((cnt, freed)) => {
+                            if let Some(cur) = &self.current_pdf_rel {
+                                if delete_batch.iter().any(|n| cur == &format!(".history/{n}")) {
+                                    self.current_pdf_rel = None;
+                                    self.pdf_pages.clear();
+                                    self.pdf_sel = None;
                                 }
-                                for n in &delete_batch {
-                                    self.selected_pdf_history.remove(n);
-                                }
-                                self.refresh_project_files();
-                                self.set_status(format!("Freed {} ({cnt} cached PDF(s) deleted)", format_bytes(freed)), false);
                             }
-                            Err(e) => self.set_status(e, true),
+                            for n in &delete_batch {
+                                self.selected_pdf_history.remove(n);
+                            }
+                            self.refresh_project_files();
+                            self.set_status(format!("Freed {} ({cnt} cached PDF(s) deleted)", format_bytes(freed)), false);
                         }
+                        Err(e) => self.set_status(e, true),
                     }
                 }
             }
-        });
+        }
 
         match row_req {
             Some(FileRowReq::Open(f)) => self.open_file(ctx, &f),
@@ -4577,21 +4706,28 @@ impl TexCraftApp {
                     ui.separator();
 
                     let theme = self.theme;
+                    let active_pal = theme.palette();
+                    let text_scale_bits = self.text_scale.to_bits();
                     let galley_cache = &mut self.galley_cache;
                     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
                         let s = buf.as_str();
-                        let h = fnv1a_bytes(s.as_bytes());
-                        let len = s.len();
-                        let wrap_bits = wrap_width.to_bits();
-                        if let Some((ch, clen, cw, ct, cg)) = galley_cache.as_ref() {
-                            if *ch == h && *clen == len && *cw == wrap_bits && *ct == theme {
+                        let key = GalleyCacheKey {
+                            hash: fnv1a_bytes(s.as_bytes()),
+                            len: s.len(),
+                            wrap_bits: wrap_width.to_bits(),
+                            theme,
+                            text_scale_bits,
+                            ppp_bits: ui.ctx().pixels_per_point().to_bits(),
+                        };
+                        if let Some((cached_key, cg)) = galley_cache.as_ref() {
+                            if *cached_key == key {
                                 return Arc::clone(cg);
                             }
                         }
-                        let mut job = highlight_latex(s, pal, 13.5);
+                        let mut job = highlight_latex(s, active_pal, 13.5);
                         job.wrap.max_width = wrap_width;
                         let galley = ui.fonts_mut(|f| f.layout_job(job));
-                        *galley_cache = Some((h, len, wrap_bits, theme, Arc::clone(&galley)));
+                        *galley_cache = Some((key, Arc::clone(&galley)));
                         galley
                     };
 
@@ -5268,26 +5404,32 @@ impl TexCraftApp {
             });
         }
 
-        // Model picker
+        // Model picker + Refresh / Add Any AI buttons
         ui.horizontal(|ui| {
             if self.models.is_empty() {
                 ui.label(RichText::new("No model configured").color(pal.amber));
-                if ui.small_button("Add Key").clicked() {
+                if ui.small_button("Add AI / Key").clicked() {
                     self.show_profile_dlg = true;
                 }
             } else {
-                let cur_label = self.models[self.selected_model_idx].0.clone();
+                let cur_label = self.models[self.selected_model_idx].display.clone();
                 egui::ComboBox::from_id_salt("ai_model_picker")
                     .selected_text(cur_label)
-                    .width((panel_w - 12.0).max(40.0).min(panel_w))
+                    .width((panel_w - 64.0).max(40.0).min(panel_w))
                     .truncate()
                     .show_ui(ui, |ui| {
-                        for (idx, (lbl, _, _)) in self.models.iter().enumerate() {
-                            if ui.selectable_label(self.selected_model_idx == idx, lbl).clicked() {
+                        for (idx, m) in self.models.iter().enumerate() {
+                            if ui.selectable_label(self.selected_model_idx == idx, &m.display).clicked() {
                                 self.selected_model_idx = idx;
                             }
                         }
                     });
+                if ui.small_button("↻").on_hover_text("Refresh local & custom AI models").clicked() {
+                    self.refresh_models();
+                }
+                if ui.small_button("+").on_hover_text("Add any AI or configure local AI...").clicked() {
+                    self.show_profile_dlg = true;
+                }
             }
         });
 
@@ -5719,29 +5861,183 @@ impl TexCraftApp {
     }
 
     fn ui_dialogs(&mut self, ctx: &egui::Context, pal: ThemePalette) {
-        // Profile & Gemini API Key Dialog
+        // Profile, Any AI, Local AI & API Key Dialog
         if self.show_profile_dlg {
             let mut open = true;
-            egui::Window::new("Profile & API Keys")
+            egui::Window::new("Profile & AI Providers")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_min_width(400.0);
+                    ui.set_min_width(450.0);
+                    ScrollArea::vertical().id_salt("profile_ai_scroll").max_height(520.0).show(ui, |ui| {
                     egui::Grid::new("prof_grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                         ui.label("Author Name");
-                        ui.add(TextEdit::singleline(&mut self.prof_name).desired_width(260.0));
+                        ui.add(TextEdit::singleline(&mut self.prof_name).desired_width(290.0));
                         ui.end_row();
 
                         ui.label("Affiliation");
-                        ui.add(TextEdit::singleline(&mut self.prof_affil).desired_width(260.0));
+                        ui.add(TextEdit::singleline(&mut self.prof_affil).desired_width(290.0));
                         ui.end_row();
 
                         ui.label("Email");
-                        ui.add(TextEdit::singleline(&mut self.prof_email).desired_width(260.0));
+                        ui.add(TextEdit::singleline(&mut self.prof_email).desired_width(290.0));
                         ui.end_row();
                     });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.label(RichText::new("Any AI & Local AI (OpenAI-Compatible / Ollama / LM Studio)").strong().size(14.0).color(pal.text));
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(pal.surface)
+                        .stroke(Stroke::new(1.0, pal.line))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Local Ollama Server").strong().size(12.5).color(pal.text));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut self.ollama_url_input)
+                                        .hint_text("http://127.0.0.1:11434")
+                                        .desired_width(270.0),
+                                );
+                                if ui.button("Save & Refresh").clicked() {
+                                    match save_ollama_url(&self.ollama_url_input) {
+                                        Ok(()) => {
+                                            self.refresh_models();
+                                            let local_cnt = self.models.iter().filter(|m| m.provider == "ollama").count();
+                                            self.ai_detect_msg = format!("Ollama checked: {local_cnt} local model(s) found.");
+                                            self.set_status(self.ai_detect_msg.clone(), false);
+                                        }
+                                        Err(e) => self.ai_detect_msg = e,
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Add Any AI or Local Server (OpenAI API Format)").strong().size(12.5).color(pal.text));
+                            ui.horizontal_wrapped(|ui| {
+                                for (pname, purl, pmodel) in [
+                                    ("OpenAI", "https://api.openai.com/v1", "gpt-5.2"),
+                                    ("OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4.5"),
+                                    ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+                                    ("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+                                    ("LM Studio (Local)", "http://127.0.0.1:1234/v1", "local-model"),
+                                    ("llama.cpp / vLLM", "http://127.0.0.1:8080/v1", "default"),
+                                ] {
+                                    if ui.small_button(pname).clicked() {
+                                        self.new_ai_name = pname.to_string();
+                                        self.new_ai_base_url = purl.to_string();
+                                        self.new_ai_model = pmodel.to_string();
+                                        self.detected_ai_models.clear();
+                                        self.ai_detect_msg.clear();
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            egui::Grid::new("custom_ai_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                                ui.label("Name:");
+                                ui.add(TextEdit::singleline(&mut self.new_ai_name).hint_text("e.g., OpenAI, LM Studio").desired_width(290.0));
+                                ui.end_row();
+
+                                ui.label("Base URL:");
+                                ui.add(TextEdit::singleline(&mut self.new_ai_base_url).hint_text("http://127.0.0.1:1234/v1 or https://.../v1").desired_width(290.0));
+                                ui.end_row();
+
+                                ui.label("API Key:");
+                                ui.add(TextEdit::singleline(&mut self.new_ai_api_key).password(true).hint_text("Optional for local AI (sk-...)").desired_width(290.0));
+                                ui.end_row();
+
+                                ui.label("Model ID:");
+                                ui.add(TextEdit::singleline(&mut self.new_ai_model).hint_text("e.g., qwen2.5-coder:7b, gpt-5.2").desired_width(290.0));
+                                ui.end_row();
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Detect Models").clicked() {
+                                    match discover_openai_models(&self.new_ai_base_url, &self.new_ai_api_key) {
+                                        Ok(list) => {
+                                            if !list.is_empty() && (self.new_ai_model.trim().is_empty() || self.new_ai_model == "local-model" || self.new_ai_model == "default") {
+                                                self.new_ai_model = list[0].clone();
+                                            }
+                                            self.ai_detect_msg = format!("Detected {} model(s). Click one to select:", list.len());
+                                            self.detected_ai_models = list;
+                                        }
+                                        Err(e) => {
+                                            self.detected_ai_models.clear();
+                                            self.ai_detect_msg = e;
+                                        }
+                                    }
+                                }
+                                let add_btn = egui::Button::new(RichText::new("+ Add AI").color(Color32::WHITE)).fill(pal.accent);
+                                if ui.add(add_btn).clicked() {
+                                    let name = self.new_ai_name.trim().to_string();
+                                    let base_url = self.new_ai_base_url.trim().to_string();
+                                    let model = self.new_ai_model.trim().to_string();
+                                    let api_key = self.new_ai_api_key.trim().to_string();
+                                    if name.is_empty() || base_url.is_empty() || model.is_empty() {
+                                        self.ai_detect_msg = "Name, Base URL, and Model ID are required.".into();
+                                    } else {
+                                        let mut list = list_custom_ai_providers();
+                                        list.push(CustomAiProvider { name: name.clone(), base_url, api_key, model: model.clone() });
+                                        match save_custom_ai_providers(&list) {
+                                            Ok(()) => {
+                                                self.new_ai_name.clear();
+                                                self.new_ai_base_url.clear();
+                                                self.new_ai_api_key.clear();
+                                                self.new_ai_model.clear();
+                                                self.detected_ai_models.clear();
+                                                self.refresh_models();
+                                                if let Some(pos) = self.models.iter().position(|m| m.model_id == model && m.provider == "openai_compat") {
+                                                    self.selected_model_idx = pos;
+                                                }
+                                                self.ai_detect_msg = format!("Added {name} · {model}");
+                                                self.set_status(self.ai_detect_msg.clone(), false);
+                                            }
+                                            Err(e) => self.ai_detect_msg = e,
+                                        }
+                                    }
+                                }
+                            });
+                            if !self.ai_detect_msg.is_empty() {
+                                ui.label(RichText::new(&self.ai_detect_msg).size(11.5).color(pal.muted));
+                            }
+                            if !self.detected_ai_models.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for mid in self.detected_ai_models.iter().take(24) {
+                                        if ui.selectable_label(self.new_ai_model == *mid, mid).clicked() {
+                                            self.new_ai_model = mid.clone();
+                                        }
+                                    }
+                                });
+                            }
+
+                            if !self.custom_ai_providers.is_empty() {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.label(RichText::new("Configured Custom / Local Providers").strong().size(12.0).color(pal.text));
+                                let mut remove_idx: Option<usize> = None;
+                                for (i, c) in self.custom_ai_providers.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("{} · {}  ({})", c.name, c.model, c.base_url)).size(11.5).color(pal.muted));
+                                        if ui.small_button(RichText::new("Remove").color(pal.red)).clicked() {
+                                            remove_idx = Some(i);
+                                        }
+                                    });
+                                }
+                                if let Some(idx) = remove_idx {
+                                    let mut list = self.custom_ai_providers.clone();
+                                    list.remove(idx);
+                                    if save_custom_ai_providers(&list).is_ok() {
+                                        self.refresh_models();
+                                    }
+                                }
+                            }
+                        });
 
                     ui.add_space(10.0);
                     ui.separator();
@@ -5939,6 +6235,7 @@ impl TexCraftApp {
                         if ui.button("Cancel").clicked() {
                             self.show_profile_dlg = false;
                         }
+                    });
                     });
                 });
             if !open {
@@ -7903,4 +8200,54 @@ fn is_in_math_mode(text: &str, cursor_char: usize) -> bool {
     }
 
     in_dollar || in_ddollar || in_paren || in_bracket || env_depth > 0
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    fn rel_lum(c: Color32) -> f32 {
+        0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
+    }
+
+    #[test]
+    fn all_themes_have_legible_editor_contrast() {
+        for theme in ThemeKind::ALL {
+            let p = theme.palette();
+            let bg_lum = rel_lum(p.bg);
+            assert!(
+                (bg_lum - rel_lum(p.text)).abs() > 100.0,
+                "{:?} lacks bg/text contrast",
+                theme
+            );
+            for (name, fg) in [
+                ("syn_cmd", p.syn_cmd),
+                ("syn_env", p.syn_env),
+                ("syn_math", p.syn_math),
+                ("syn_brace", p.syn_brace),
+            ] {
+                assert!(
+                    (bg_lum - rel_lum(fg)).abs() > 60.0,
+                    "{:?} {} lacks contrast against bg",
+                    theme,
+                    name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn galley_cache_key_distinguishes_theme_scale_and_dpi() {
+        let base = GalleyCacheKey {
+            hash: 123,
+            len: 42,
+            wrap_bits: 500.0_f32.to_bits(),
+            theme: ThemeKind::Dark,
+            text_scale_bits: 1.0_f32.to_bits(),
+            ppp_bits: 1.0_f32.to_bits(),
+        };
+        assert_ne!(base, GalleyCacheKey { theme: ThemeKind::Light, ..base });
+        assert_ne!(base, GalleyCacheKey { text_scale_bits: 1.15_f32.to_bits(), ..base });
+        assert_ne!(base, GalleyCacheKey { ppp_bits: 1.5_f32.to_bits(), ..base });
+    }
 }

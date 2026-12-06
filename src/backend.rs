@@ -68,30 +68,33 @@ existing \\cite, \\ref and \\label commands; never invent citations, data or res
 
 pub const CLAUDE_MODELS: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
 pub const GEMINI_MODELS: &[&str] = &[
-    "gemini-3.8-flash",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-flash-latest",
-    "gemini-flash-lite-latest",
     "gemini-4-hydrogen",
+    "gemini-3.8-flash",
     "gemini-pro-latest",
+    "gemini-flash-latest",
 ];
 
 fn gemini_candidates(picked: String) -> Vec<String> {
     let mut candidates = vec![picked];
     for fb in [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-flash-lite-latest",
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-flash-latest",
-        "gemini-4-hydrogen",
+        "gemini-pro-latest",
     ] {
         if !candidates.contains(&fb.to_string()) {
             candidates.push(fb.to_string());
         }
     }
     candidates
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomAiProvider {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
 }
 
 /// Models offered in the picker: the env choice first, then the known ones.
@@ -911,6 +914,134 @@ pub fn save_profile(b: &Value) -> Result<Value, String> {
     let p = Value::Object(map);
     fs::write(workspace().join(".profile.json"), p.to_string()).map_err(|e| e.to_string())?;
     Ok(p)
+}
+
+/// Load user-configured custom OpenAI-compatible AI providers (cloud or local) from `.profile.json`.
+pub fn list_custom_ai_providers() -> Vec<CustomAiProvider> {
+    profile()
+        .get("custom_ai_providers")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let name = item["name"].as_str()?.trim().to_string();
+            let base_url = item["base_url"].as_str()?.trim().to_string();
+            let model = item["model"].as_str()?.trim().to_string();
+            let api_key = item["api_key"].as_str().unwrap_or("").trim().to_string();
+            if name.is_empty() || base_url.is_empty() || model.is_empty() {
+                return None;
+            }
+            Some(CustomAiProvider { name, base_url, api_key, model })
+        })
+        .collect()
+}
+
+pub fn save_custom_ai_providers(list: &[CustomAiProvider]) -> Result<(), String> {
+    let p = profile();
+    let mut map = p.as_object().cloned().unwrap_or_default();
+    let arr: Vec<Value> = list
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name.trim(),
+                "base_url": c.base_url.trim(),
+                "api_key": c.api_key.trim(),
+                "model": c.model.trim(),
+            })
+        })
+        .collect();
+    map.insert("custom_ai_providers".into(), Value::Array(arr));
+    fs::write(workspace().join(".profile.json"), Value::Object(map).to_string()).map_err(|e| e.to_string())
+}
+
+pub fn get_ollama_url() -> String {
+    if let Some(u) = profile().get("ollama_url").and_then(|v| v.as_str()) {
+        let u = u.trim().trim_end_matches('/');
+        if !u.is_empty() {
+            return u.to_string();
+        }
+    }
+    env::var("OLLAMA_URL")
+        .ok()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:11434".into())
+}
+
+pub fn save_ollama_url(url: &str) -> Result<(), String> {
+    let clean = url.trim().trim_end_matches('/');
+    let p = profile();
+    let mut map = p.as_object().cloned().unwrap_or_default();
+    if clean.is_empty() {
+        map.remove("ollama_url");
+    } else {
+        map.insert("ollama_url".into(), json!(clean));
+    }
+    fs::write(workspace().join(".profile.json"), Value::Object(map).to_string()).map_err(|e| e.to_string())
+}
+
+fn normalize_openai_chat_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/chat/completions")
+    }
+}
+
+/// Probe an OpenAI-compatible (or local LM Studio / vLLM / llama.cpp / OpenRouter) `/models` endpoint.
+pub fn discover_openai_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter a Base URL first.".into());
+    }
+    let root = trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed);
+    let url = format!("{root}/models");
+    let mut req = http_agent().get(&url);
+    if !api_key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
+    }
+    let val: Value = match req.call() {
+        Ok(r) => r.into_json().map_err(|e| format!("Invalid JSON from {url}: {e}"))?,
+        Err(ureq::Error::Status(code, r)) => return Err(format!("HTTP {code}: {}", r.into_string().unwrap_or_default())),
+        Err(e) => return Err(format!("Could not reach {url}: {e}")),
+    };
+    let mut ids: Vec<String> = val["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
+    if ids.is_empty() {
+        ids = val["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["name"].as_str().or(m["id"].as_str()).map(String::from))
+            .collect();
+    }
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err("Connected, but no models were listed. You can type the model ID manually.".into());
+    }
+    Ok(ids)
+}
+
+fn parse_openai_sse_chunk(line: &str) -> Option<(Option<String>, Option<String>, bool)> {
+    let data = line.strip_prefix("data:")?.trim();
+    if data == "[DONE]" {
+        return Some((None, None, true));
+    }
+    let ev: Value = serde_json::from_str(data).ok()?;
+    let delta = &ev["choices"][0]["delta"];
+    let text = delta["content"].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let thinking = delta["reasoning_content"]
+        .as_str()
+        .or_else(|| delta["reasoning"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some((text, thinking, false))
 }
 
 pub enum GeminiAuth {
@@ -1888,6 +2019,34 @@ pub fn ask_ai(b: &Value) -> Result<String, String> {
                 .map_err(|e| format!("Local model unavailable ({e}). Install Ollama from ollama.com, then run: ollama pull llama3.2"))?;
             r["message"]["content"].as_str().unwrap_or("").to_string()
         }
+        "openai_compat" => {
+            let base = s("base_url");
+            if base.trim().is_empty() {
+                return Err("Custom AI provider is missing a Base URL.".into());
+            }
+            let model = s("model");
+            if model.trim().is_empty() {
+                return Err("Custom AI provider is missing a model name.".into());
+            }
+            let url = normalize_openai_chat_url(&base);
+            let mut req = agent.post(&url);
+            let api_key = s("api_key");
+            if !api_key.trim().is_empty() {
+                req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
+            }
+            let r = post(
+                req,
+                json!({
+                    "model": model,
+                    "stream": false,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt}
+                    ]
+                }),
+            )?;
+            r["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string()
+        }
         _ => return Err("unknown provider".into()),
     };
     if text.trim().is_empty() {
@@ -1919,7 +2078,7 @@ fn ollama_probe_agent() -> &'static ureq::Agent {
 }
 
 fn ollama_url() -> String {
-    env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into())
+    get_ollama_url()
 }
 
 /// Models on the local Ollama server, if it's running.
@@ -2077,6 +2236,50 @@ pub fn chat_stream(b: &Value, emit: Emit) -> Result<Value, String> {
                 }
                 if ev["done"] == true {
                     break;
+                }
+            }
+            Ok(json!({"done": true, "content": all}))
+        }
+        "openai_compat" => {
+            let base = b["base_url"].as_str().unwrap_or("").trim();
+            if base.is_empty() {
+                return Err("Custom AI provider is missing a Base URL.".into());
+            }
+            let model = b["model"].as_str().unwrap_or("").trim();
+            if model.is_empty() {
+                return Err("Custom AI provider is missing a model name.".into());
+            }
+            let url = normalize_openai_chat_url(base);
+            let messages: Vec<Value> = std::iter::once(json!({"role": "system", "content": system}))
+                .chain(msgs.iter().map(|m| {
+                    json!({
+                        "role": if m["role"] == "assistant" { "assistant" } else { "user" },
+                        "content": text_of(m)
+                    })
+                }))
+                .collect();
+            let mut req = agent.post(&url);
+            if let Some(k) = b["api_key"].as_str().map(str::trim).filter(|k| !k.is_empty()) {
+                req = req.set("Authorization", &format!("Bearer {k}"));
+            }
+            let lines = open_stream(
+                req,
+                json!({"model": model, "messages": messages, "stream": true}),
+            )?;
+            let mut all = String::new();
+            for line in lines.lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                if let Some((text_opt, think_opt, done)) = parse_openai_sse_chunk(&line) {
+                    if done {
+                        break;
+                    }
+                    if let Some(th) = think_opt {
+                        emit(json!({"thinking": th})).map_err(out)?;
+                    }
+                    if let Some(t) = text_opt {
+                        all.push_str(&t);
+                        emit(json!({"t": t})).map_err(out)?;
+                    }
                 }
             }
             Ok(json!({"done": true, "content": all}))
@@ -2601,5 +2804,29 @@ good cite\n\
         );
         assert_eq!(format_errors_for_prompt(&json!([])), "none");
         assert_eq!(format_errors_for_prompt(&json!("line 4: bad")), "line 4: bad");
+    }
+
+    #[test]
+    fn gemini_models_exclude_legacy_2_5() {
+        assert!(!GEMINI_MODELS.iter().any(|m| m.contains("2.5")));
+        assert!(GEMINI_MODELS.contains(&"gemini-4-hydrogen"));
+    }
+
+    #[test]
+    fn openai_compat_helpers_parse_sse_and_urls() {
+        assert_eq!(
+            normalize_openai_chat_url("http://127.0.0.1:1234/v1/"),
+            "http://127.0.0.1:1234/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_openai_chat_url("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        let chunk = r#"data: {"choices":[{"delta":{"content":"Hello","reasoning_content":"step1"}}]}"#;
+        assert_eq!(
+            parse_openai_sse_chunk(chunk),
+            Some((Some("Hello".into()), Some("step1".into()), false))
+        );
+        assert_eq!(parse_openai_sse_chunk("data: [DONE]"), Some((None, None, true)));
     }
 }
