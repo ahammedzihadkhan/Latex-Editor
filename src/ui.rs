@@ -3712,11 +3712,11 @@ impl TexCraftApp {
                 panel.resizable(false).exact_size(cur_w)
             };
             let resp = panel.show(ui, |ui| {
-                ui.set_clip_rect(ui.max_rect());
-                ui.set_max_width(ui.available_width());
-                if files_t > 0.5 && ui.available_width() >= 100.0 {
-                    self.ui_file_tree(ui, ctx, pal);
-                }
+                isolated_panel_body(ui, "files_panel_body", |ui| {
+                    if files_t > 0.5 && ui.available_width() >= 100.0 {
+                        self.ui_file_tree(ui, ctx, pal);
+                    }
+                });
             });
             ui.painter().vline(
                 resp.response.rect.right(),
@@ -3740,11 +3740,11 @@ impl TexCraftApp {
                 panel.resizable(false).exact_size(cur_w)
             };
             let resp = panel.show(ui, |ui| {
-                ui.set_clip_rect(ui.max_rect());
-                ui.set_max_width(ui.available_width());
-                if ai_t > 0.5 && ui.available_width() >= 140.0 {
-                    self.ui_ai_panel(ui, ctx, pal);
-                }
+                isolated_panel_body(ui, "ai_panel_body", |ui| {
+                    if ai_t > 0.5 && ui.available_width() >= 140.0 {
+                        self.ui_ai_panel(ui, ctx, pal);
+                    }
+                });
             });
             if ai_t >= 0.99 {
                 self.ai_panel_w = resp.response.rect.width().clamp(220.0, max_ai_w);
@@ -5370,6 +5370,7 @@ impl TexCraftApp {
             .map(|s| (s.id, s.title.clone(), s.messages.len()))
             .collect();
         if matching_sessions.len() > 1 {
+            let mut del_clicked = false;
             ui.horizontal(|ui| {
                 let cur_title = matching_sessions
                     .iter()
@@ -5379,29 +5380,36 @@ impl TexCraftApp {
                     })
                     .unwrap_or_else(|| "Session".into());
                 let show_del = !(self.chat_streaming && self.streaming_session_id == Some(active_sid));
-                let del_reserve = if show_del { 52.0 } else { 12.0 };
-                let combo_w = (panel_w - del_reserve).max(40.0).min(panel_w);
-                egui::ComboBox::from_id_salt(("ai_session_picker", tab))
-                    .selected_text(cur_title)
-                    .width(combo_w)
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for (sid, title, cnt) in &matching_sessions {
-                            let lbl = if *cnt > 0 { format!("{title} ({cnt})") } else { title.clone() };
-                            if ui.selectable_label(*sid == active_sid, lbl).clicked() {
-                                self.set_active_session_id(tab, *sid);
-                            }
-                        }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if show_del
+                        && ui
+                            .small_button("Del")
+                            .on_hover_text("Delete current session")
+                            .clicked()
+                    {
+                        del_clicked = true;
+                    }
+                    let combo_w = (ui.available_width() - 2.0).max(40.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt(("ai_session_picker", tab))
+                            .selected_text(cur_title)
+                            .width(combo_w)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for (sid, title, cnt) in &matching_sessions {
+                                    let lbl = if *cnt > 0 { format!("{title} ({cnt})") } else { title.clone() };
+                                    if ui.selectable_label(*sid == active_sid, lbl).clicked() {
+                                        self.set_active_session_id(tab, *sid);
+                                    }
+                                }
+                            });
                     });
-                if show_del
-                    && ui
-                        .small_button("Del")
-                        .on_hover_text("Delete current session")
-                        .clicked()
-                {
-                    self.delete_ai_session(active_sid);
-                }
+                });
             });
+            if del_clicked {
+                self.delete_ai_session(active_sid);
+            }
         }
 
         // Model picker + Refresh / Add Any AI buttons
@@ -5413,21 +5421,35 @@ impl TexCraftApp {
                 }
             } else {
                 let cur_label = self.models[self.selected_model_idx].display.clone();
-                egui::ComboBox::from_id_salt("ai_model_picker")
-                    .selected_text(cur_label)
-                    .width((panel_w - 64.0).max(40.0).min(panel_w))
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for (idx, m) in self.models.iter().enumerate() {
-                            if ui.selectable_label(self.selected_model_idx == idx, &m.display).clicked() {
-                                self.selected_model_idx = idx;
-                            }
-                        }
+                let mut refresh_clicked = false;
+                let mut add_clicked = false;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui.small_button("+").on_hover_text("Add any AI or configure local AI...").clicked() {
+                        add_clicked = true;
+                    }
+                    if ui.small_button("↻").on_hover_text("Refresh local & custom AI models").clicked() {
+                        refresh_clicked = true;
+                    }
+                    let combo_w = (ui.available_width() - 2.0).max(40.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("ai_model_picker")
+                            .selected_text(cur_label)
+                            .width(combo_w)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for (idx, m) in self.models.iter().enumerate() {
+                                    if ui.selectable_label(self.selected_model_idx == idx, &m.display).clicked() {
+                                        self.selected_model_idx = idx;
+                                    }
+                                }
+                            });
                     });
-                if ui.small_button("↻").on_hover_text("Refresh local & custom AI models").clicked() {
+                });
+                if refresh_clicked {
                     self.refresh_models();
                 }
-                if ui.small_button("+").on_hover_text("Add any AI or configure local AI...").clicked() {
+                if add_clicked {
                     self.show_profile_dlg = true;
                 }
             }
@@ -5585,7 +5607,7 @@ impl TexCraftApp {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                let inner_w = (ui.available_width() - 6.0).max(120.0);
+                let inner_w = (ui.available_width() - 6.0).max(80.0);
                 ui.set_max_width(inner_w);
                 let messages = &self.chat_sessions[active_s_idx].messages;
                 if messages.is_empty() {
@@ -7539,6 +7561,20 @@ fn apple_anim(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, o
     apple_ease_out(ctx.animate_value_with_time(egui::Id::unique(id), if open { 1.0 } else { 0.0 }, secs))
 }
 
+/// Isolate a side panel's interior from expanding its parent `Panel` width across frames.
+fn isolated_panel_body(ui: &mut Ui, id_salt: &str, add_contents: impl FnOnce(&mut Ui)) {
+    let rect = ui.available_rect_before_wrap();
+    ui.advance_cursor_after_rect(rect);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id_salt)
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.shrink_clip_rect(rect);
+    add_contents(&mut child);
+}
+
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| ((x as f32) + (y as f32 - x as f32) * t).round() as u8;
@@ -8249,5 +8285,45 @@ mod theme_tests {
         assert_ne!(base, GalleyCacheKey { theme: ThemeKind::Light, ..base });
         assert_ne!(base, GalleyCacheKey { text_scale_bits: 1.15_f32.to_bits(), ..base });
         assert_ne!(base, GalleyCacheKey { ppp_bits: 1.5_f32.to_bits(), ..base });
+    }
+}
+
+#[cfg(test)]
+mod panel_layout_tests {
+    use super::*;
+
+    #[test]
+    fn isolated_side_panel_does_not_expand_across_frames_on_child_overflow() {
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        for _ in 0..10 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let resp = egui::Panel::right("ai_panel")
+                    .resizable(true)
+                    .default_size(300.0)
+                    .size_range(220.0..=480.0)
+                    .show(ui, |ui| {
+                        isolated_panel_body(ui, "ai_panel_body", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.allocate_exact_size(Vec2::new(600.0, 24.0), Sense::hover());
+                            });
+                        });
+                    });
+                widths.push(resp.response.rect.width());
+                egui::CentralPanel::default().show(ui, |_| {});
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(widths.len(), 10);
+        for (frame, w) in widths.iter().enumerate() {
+            assert!(
+                (*w - 300.0).abs() <= 0.5,
+                "frame {frame} width drifted to {w} instead of staying 300.0; history={widths:?}"
+            );
+        }
     }
 }
